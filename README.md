@@ -8,13 +8,11 @@ A native Kotlin & Jetpack Compose wireless audio companion for **OnePlus Nord Bu
 
 ## Direct APK Download
 
-<p align="left">
-  <a href="./BAZZ.apk" download="BAZZ.apk">
-    <img src="https://img.shields.io/badge/Download%20APK-BAZZ%20v1.0-34C759?style=for-the-badge&logo=android&logoColor=white" alt="Download BAZZ APK" />
-  </a>
-</p>
+[![Download BAZZ APK](https://img.shields.io/badge/Download%20APK-BAZZ%20v1.0-34C759?style=for-the-badge&logo=android&logoColor=white)](BAZZ.apk?raw=true)
 
-👉 **[Direct Download: BAZZ.apk](./BAZZ.apk)** *(tap the button or link above to download the installable Android APK directly from the main folder)*
+👉 **[Direct Download: BAZZ.apk](BAZZ.apk?raw=true)** · [View `BAZZ.apk` in folder](BAZZ.apk)
+
+> **Note:** On GitHub, the button above downloads `BAZZ.apk` directly via `?raw=true`. If you are viewing this README inside the Google AI Studio editor (which does not serve direct binary downloads from Markdown links), download the APK using the **Settings → Export / APK** menu or push the project to GitHub.
 
 ---
 
@@ -38,6 +36,6 @@ A native Kotlin & Jetpack Compose wireless audio companion for **OnePlus Nord Bu
 
 ## Installing the APK
 
-1. Download **`BAZZ.apk`** using the button above.
+1. Download **`BAZZ.apk`** using the button above (on GitHub) or via **Settings → Export / APK** in AI Studio.
 2. Open the downloaded file on your Android device (Android 7.0+ / API 24+).
 3. Allow installation from your browser or file manager if prompted, then launch **Bazz**.
