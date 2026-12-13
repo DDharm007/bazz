@@ -75,6 +75,7 @@ class DirectionalSignalTracker {
     private var activeSourceKey: String? = null
     private var smoothedBearingDeg: Float? = null
     private var lastConfidencePct: Int = 0
+    private var peakConfidenceSeen: Int = 0
     private var trackingHint: String = "Turn slowly to pinpoint direction"
 
     // Rolling walk-segment gradient tracker (only armed by verified real walking steps!)
@@ -98,6 +99,7 @@ class DirectionalSignalTracker {
         activeSourceKey = null
         smoothedBearingDeg = null
         lastConfidencePct = 0
+        peakConfidenceSeen = 0
         stepsDetected = 0
         walkStartRssi = null
         walkStartHeadingDeg = null
@@ -278,41 +280,62 @@ class DirectionalSignalTracker {
 
         val vecMag = hypot(vecSin, vecCos)
 
+        // Parabolic sub-bin interpolation around the strongest discrete bin for sub-5° precision
+        val bestIdx = (((bestBinDeg / binSizeDeg).roundToInt()) % numBins + numBins) % numBins
+        val leftRssi = bins[(bestIdx - 1 + numBins) % numBins].emaRssi
+        val centerRssi = bins[bestIdx].emaRssi
+        val rightRssi = bins[(bestIdx + 1) % numBins].emaRssi
+        val refinedPeakDeg = if (!leftRssi.isNaN() && !centerRssi.isNaN() && !rightRssi.isNaN()) {
+            val denom = leftRssi - 2f * centerRssi + rightRssi
+            val offsetBins = if (abs(denom) > 0.2f) {
+                (0.5f * (leftRssi - rightRssi) / denom).coerceIn(-0.5f, 0.5f)
+            } else 0f
+            ((bestIdx + offsetBins) * binSizeDeg + 360f) % 360f
+        } else {
+            bestBinDeg
+        }
+
         val candidateHeading: Float = when {
             walkGradientHeading != null && rssiSpread < 1.5f -> walkGradientHeading
-            vecMag > 0.35 && (rssiSpread >= 1.2f || walkGradientHeading != null) -> {
+            vecMag > 0.45 && (rssiSpread >= 1.4f || walkGradientHeading != null) -> {
                 val cardioidDeg = ((Math.toDegrees(atan2(vecSin, vecCos)).toFloat()) + 360f) % 360f
-                // Blend cardioid direction slightly toward the strongest direct bin when spread is clear
                 if (rssiSpread >= 2.2f && walkGradientHeading == null) {
-                    val diff = CompassEngine.shortestSignedDelta(cardioidDeg, bestBinDeg)
-                    (cardioidDeg + diff * 0.25f + 360f) % 360f
+                    val diff = CompassEngine.shortestSignedDelta(cardioidDeg, refinedPeakDeg)
+                    (cardioidDeg + diff * 0.28f + 360f) % 360f
                 } else {
                     cardioidDeg
                 }
             }
-            // If we haven't swept enough yet, anchor softly to the strongest observed heading (never 0° North!)
-            activeBinCount >= 1 -> bestBinDeg
+            activeBinCount >= 1 -> refinedPeakDeg
             else -> normDeg
         }
 
-        // Smooth bearing cleanly; snap fast when a clear walking reversal or strong peak occurs
-        val alpha = when {
-            walkGradientHeading != null -> 0.85f
-            rssiSpread >= 3.5f -> 0.55f
-            else -> 0.38f
-        }
-        smoothedBearingDeg = smoothedBearingDeg?.let { prev ->
-            val diff = CompassEngine.shortestSignedDelta(prev, candidateHeading)
-            (prev + diff * alpha + 360f) % 360f
-        } ?: candidateHeading
-
-        // Compute honest directional lock confidence (0..98%) from sweep coverage + signal contrast
+        // Compute honest directional lock confidence (0..96%) from sweep coverage + signal contrast
         val contrastScore = (rssiSpread / 6.0f).coerceIn(0f, 1f)
         val sweepScore = (activeBinCount / 8f).coerceIn(0f, 1f)
         val walkBonus = if (walkGradientHeading != null) 0.22f else 0f
         lastConfidencePct = ((contrastScore * 0.52f + sweepScore * 0.38f + walkBonus) * 100f)
             .roundToInt()
             .coerceIn(12, 96)
+        val confidenceImproving = lastConfidencePct > peakConfidenceSeen + 2
+        if (lastConfidencePct > peakConfidenceSeen) {
+            peakConfidenceSeen = lastConfidencePct
+        }
+
+        // Fast convergence while sweeping to discover a stronger peak; tight anti-jitter lock once settled
+        smoothedBearingDeg = smoothedBearingDeg?.let { prev ->
+            val diff = CompassEngine.shortestSignedDelta(prev, candidateHeading)
+            val absDiff = abs(diff)
+            val step = when {
+                walkGradientHeading != null -> (diff * 0.85f).coerceIn(-65f, 65f)
+                confidenceImproving -> (diff * 0.58f).coerceIn(-28f, 28f)
+                absDiff < 4.5f -> diff * 0.06f
+                lastConfidencePct >= 65 -> (diff * 0.16f).coerceIn(-8f, 8f)
+                rssiSpread >= 3.2f -> (diff * 0.32f).coerceIn(-16f, 16f)
+                else -> (diff * 0.24f).coerceIn(-12f, 12f)
+            }
+            (prev + step + 360f) % 360f
+        } ?: candidateHeading
 
         trackingHint = when {
             walkGradientHeading != null && walkGradientHeading != walkDir ->
@@ -538,9 +561,12 @@ class CompassEngine(context: Context) : SensorEventListener {
                         } else {
                             gz
                         }
-                        val deltaDeg = Math.toDegrees((-omegaWorldUpRad * dt).toDouble()).toFloat()
-                        fusedAzimuthDeg = (fusedAzimuthDeg + deltaDeg + 360f) % 360f
-                        emitHeading(fusedAzimuthDeg)
+                        // Suppress tiny gyro bias micro-shiver when holding phone steady
+                        if (abs(omegaWorldUpRad) >= 0.012f) {
+                            val deltaDeg = Math.toDegrees((-omegaWorldUpRad * dt).toDouble()).toFloat()
+                            fusedAzimuthDeg = (fusedAzimuthDeg + deltaDeg + 360f) % 360f
+                            emitHeading(fusedAzimuthDeg)
+                        }
                     }
                 }
                 lastGyroTimestampNs = ts
@@ -588,9 +614,13 @@ class CompassEngine(context: Context) : SensorEventListener {
             fusedAzimuthDeg = anchorDeg
             headingInitialized = true
         } else {
-            val blend = if (gyroscope != null) 0.08f else 0.22f
+            // Gyro-dominant fusion (0.018f at 50Hz) rejects indoor magnetic table/appliance jitter
+            // while still gently preventing long-term gyro yaw drift.
+            val blend = if (gyroscope != null) 0.018f else 0.16f
             val diff = shortestSignedDelta(fusedAzimuthDeg, anchorDeg)
-            fusedAzimuthDeg = (fusedAzimuthDeg + diff * blend + 360f) % 360f
+            if (abs(diff) >= 0.6f) {
+                fusedAzimuthDeg = (fusedAzimuthDeg + diff * blend + 360f) % 360f
+            }
         }
         emitHeading(fusedAzimuthDeg)
     }

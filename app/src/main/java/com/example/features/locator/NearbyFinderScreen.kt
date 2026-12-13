@@ -183,27 +183,44 @@ fun NearbyFinderScreen(
         0f
     }
 
-    // Continuous unwrapped shortest-arc angle so the arrow rotates seamlessly across 0°/360°
+    // Continuous unwrapped shortest-arc angle with 1.8° visual deadband so tiny sensor noise never shivers the arrow
     var unwrappedAngle by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(rawRelativeAngle, hasArrowDirection) {
         if (hasArrowDirection) {
             val currentMod = ((unwrappedAngle % 360f) + 540f) % 360f - 180f
             val delta = ((rawRelativeAngle - currentMod + 540f) % 360f) - 180f
-            unwrappedAngle += delta
+            if (abs(delta) >= 1.8f) {
+                unwrappedAngle += delta
+            }
         }
     }
 
-    // Crisp, instantaneous real-time spring response matching Apple CoreMotion feel
+    // Critically damped spring (dampingRatio = 1.0f -> ZERO overshoot/jitter, liquid-smooth CoreMotion feel)
     val smoothArrowAngle by animateFloatAsState(
         targetValue = unwrappedAngle,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+        animationSpec = spring(dampingRatio = 1.0f, stiffness = 240f),
         label = "precisionArrowAngle"
     )
 
-    val distanceMeters: Float? = when {
+    val rawDistanceMeters: Float? = when {
         usingBluetoothMode -> compassState.estimatedTargetDistanceMeters ?: activeReading?.estimatedDistanceMeters
         usingGpsMode -> gpsTarget?.distanceMeters
         else -> null
+    }
+
+    // Smooth displayed distance with gentle deadband so "0.8 m" doesn't flicker 0.8 <-> 0.9 five times/sec
+    var distanceMeters by remember { mutableStateOf<Float?>(null) }
+    LaunchedEffect(rawDistanceMeters) {
+        if (rawDistanceMeters == null) {
+            distanceMeters = null
+        } else {
+            val prev = distanceMeters
+            distanceMeters = when {
+                prev == null -> rawDistanceMeters
+                abs(rawDistanceMeters - prev) < 0.08f -> prev
+                else -> prev * 0.65f + rawDistanceMeters * 0.35f
+            }
+        }
     }
 
     // Convert arrow into the glowing "here" dot ONLY when the phone is right beside / touching the earbuds.
@@ -229,7 +246,17 @@ fun NearbyFinderScreen(
         }
     }
 
-    val isAligned = hasArrowDirection && abs(rawRelativeAngle) <= 20f
+    // Alignment hysteresis (enter <= 18°, exit > 24°) prevents green <-> dark background flicker at the boundary
+    var isAligned by remember { mutableStateOf(false) }
+    LaunchedEffect(rawRelativeAngle, hasArrowDirection) {
+        if (!hasArrowDirection) {
+            isAligned = false
+        } else {
+            val absAng = abs(rawRelativeAngle)
+            if (!isAligned && absAng <= 18f) isAligned = true
+            else if (isAligned && absAng > 24f) isAligned = false
+        }
+    }
     val isGettingClose = (usingBluetoothMode && (activeReading?.filteredRssi ?: -100f) >= -72f) ||
         (usingGpsMode && (gpsTarget?.distanceMeters ?: 999f) <= 15f)
 

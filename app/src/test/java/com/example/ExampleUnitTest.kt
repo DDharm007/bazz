@@ -290,4 +290,35 @@ class ExampleUnitTest {
         assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds(null))
         assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds(""))
     }
+
+    @Test
+    fun `DirectionalSignalTracker stays rock-steady without jitter under noisy indoor RSSI after lock`() {
+        val tracker = DirectionalSignalTracker()
+        // Establish clean lock on East (90°)
+        val sweep = listOf(
+            0f to -64f, 45f to -60.5f, 90f to -58f, 135f to -60.5f,
+            180f to -65f, 225f to -68.5f, 270f to -70f, 315f to -68f, 90f to -58f
+        )
+        var t = 1_000L
+        var snap = tracker.pushSample(-64f, 0f, true, nowMs = t)
+        for ((deg, rssi) in sweep) {
+            t += 400L
+            snap = tracker.pushSample(rssi, deg, true, nowMs = t)
+        }
+        val lockedBearing = snap.peakHeading!!
+        // Now inject ±3 dB alternating indoor RF noise while user holds phone facing 90°
+        val noisySamples = listOf(-56f, -61f, -57f, -60f, -55.5f, -61.5f, -58f, -59.5f)
+        var maxStepJitter = 0f
+        var prev = lockedBearing
+        for (r in noisySamples) {
+            t += 200L
+            val next = tracker.pushSample(r, 90f, true, nowMs = t).peakHeading!!
+            val delta = kotlin.math.abs(CompassEngine.shortestSignedDelta(prev, next))
+            if (delta > maxStepJitter) maxStepJitter = delta
+            prev = next
+        }
+        assertTrue("Expected anti-jitter step <= 6°, got $maxStepJitter°", maxStepJitter <= 6f)
+        val finalErr = kotlin.math.abs(CompassEngine.shortestSignedDelta(90f, prev))
+        assertTrue("Expected final locked bearing within 15° of 90°, got $prev (err=$finalErr°)", finalErr <= 15f)
+    }
 }

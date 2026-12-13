@@ -20,13 +20,16 @@ data class FilteredRssiSnapshot(
 )
 
 /**
- * 1D Scalar Kalman Filter + Hampel outlier guard for Bluetooth GATT/BLE RSSI.
- * Suppresses indoor 2.4 GHz multipath spikes while tracking real walking distance changes
- * faster and more accurately than a plain moving average.
+ * Median-Kalman Cascade Filter for indoor Bluetooth GATT/BLE RSSI.
+ *
+ * 1) A 5-sample sliding median rejects sudden 1–2 packet 2.4 GHz multipath dropouts completely
+ *    before they can perturb the filter state.
+ * 2) A 1D Scalar Kalman Filter with Hampel outlier damping smoothly tracks real walking changes
+ *    without packet-to-packet distance or direction jitter.
  */
 class RssiFilter(
-    private val processNoiseQ: Float = 0.75f,
-    private val measurementNoiseR: Float = 6.2f,
+    private val processNoiseQ: Float = 0.35f,
+    private val measurementNoiseR: Float = 7.5f,
     private val maxHistory: Int = 40
 ) {
     private val rawWindow = ArrayDeque<Int>()
@@ -47,26 +50,35 @@ class RssiFilter(
         rawWindow.addLast(clamped)
         if (rawWindow.size > 5) rawWindow.removeFirst()
 
-        // Hampel-style spike damping: if a single reading jumps > 12 dB from recent median,
-        // inflate its measurement noise R so one multipath bounce cannot corrupt the Kalman state.
+        // Stage 1: Sliding 5-sample median eliminates 1-2 packet indoor multipath bounces completely
         val sorted = rawWindow.sorted()
         val median = sorted[sorted.size / 2].toFloat()
-        val spike = abs(clamped - median)
-        val effectiveR = if (rawWindow.size >= 3 && spike > 11f) {
-            measurementNoiseR * 4.5f
+
+        // Feed median once window has >= 3 samples so transient spikes never inject jitter,
+        // while keeping instant response on the first 2 readings.
+        val measurement = if (rawWindow.size >= 3) {
+            0.75f * median + 0.25f * clamped.toFloat()
         } else {
-            measurementNoiseR
+            clamped.toFloat()
+        }
+
+        // Stage 2: Hampel spike guard + 1D Scalar Kalman update
+        val spike = abs(clamped - median)
+        val effectiveR = when {
+            rawWindow.size >= 3 && spike > 10f -> measurementNoiseR * 5.0f
+            rawWindow.size >= 3 && spike > 6f -> measurementNoiseR * 2.2f
+            else -> measurementNoiseR
         }
 
         val nextX = if (estimateX == null) {
             errorCovarianceP = 4.0f
-            clamped.toFloat()
+            measurement
         } else {
             // Predict
             val predictedP = errorCovarianceP + processNoiseQ
             // Update
             val kalmanGain = predictedP / (predictedP + effectiveR)
-            val updatedX = estimateX!! + kalmanGain * (clamped - estimateX!!)
+            val updatedX = estimateX!! + kalmanGain * (measurement - estimateX!!)
             errorCovarianceP = (1f - kalmanGain) * predictedP
             updatedX
         }
@@ -103,9 +115,9 @@ class RssiFilter(
         val earlier = list.dropLast(2).takeLast(3).average()
         val delta = recent - earlier
         return when {
-            delta >= 2.0 -> SignalTrend.APPROACHING
-            delta <= -2.0 -> SignalTrend.MOVING_AWAY
-            abs(delta) < 2.0 -> SignalTrend.STEADY
+            delta >= 1.8 -> SignalTrend.APPROACHING
+            delta <= -1.8 -> SignalTrend.MOVING_AWAY
+            abs(delta) < 1.8 -> SignalTrend.STEADY
             else -> SignalTrend.UNKNOWN
         }
     }

@@ -85,7 +85,7 @@ class BleRadar(
         if (!OnePlusNordDeviceFilter.isOnePlusNordEarbuds(name)) return
         val now = System.currentTimeMillis()
         val key = address.uppercase()
-        val filter = gattFilters.getOrPut(key) { RssiFilter(processNoiseQ = 0.85f, measurementNoiseR = 5.5f) }
+        val filter = gattFilters.getOrPut(key) { RssiFilter(processNoiseQ = 0.42f, measurementNoiseR = 7.0f) }
         val filtered = filter.pushSample(rssi, now)
         val zone = ProximityEngine.classify(filtered.filteredRssi, filtered.trend, now, now)
         val distMeters = ProximityEngine.estimateDistanceMeters(filtered.filteredRssi, txPowerAt1m = -52f)
