@@ -8,11 +8,12 @@ A native Kotlin & Jetpack Compose wireless audio companion for **OnePlus Nord Bu
 
 ## Direct APK Download
 
-[![Download BAZZ APK](https://img.shields.io/badge/Download%20APK-BAZZ%20v1.0-34C759?style=for-the-badge&logo=android&logoColor=white)](BAZZ.apk?raw=true)
+[![Download BAZZ APK](https://img.shields.io/badge/Download%20APK-BAZZ%20v1.0-34C759?style=for-the-badge&logo=android&logoColor=white)](https://github.com/DDharm007/bazz/releases/latest/download/BAZZ.apk)
+[![Build APK](https://github.com/DDharm007/bazz/actions/workflows/build-apk.yml/badge.svg)](https://github.com/DDharm007/bazz/actions/workflows/build-apk.yml)
 
-👉 **[Direct Download: BAZZ.apk](BAZZ.apk?raw=true)** · [View `BAZZ.apk` in folder](BAZZ.apk)
+👉 **[Direct Download: BAZZ.apk](https://github.com/DDharm007/bazz/releases/latest/download/BAZZ.apk)** · [All Releases](https://github.com/DDharm007/bazz/releases)
 
-> **Note:** On GitHub, the button above downloads `BAZZ.apk` directly via `?raw=true`. If you are viewing this README inside the Google AI Studio editor (which does not serve direct binary downloads from Markdown links), download the APK using the **Settings → Export / APK** menu or push the project to GitHub.
+> **Note:** After pushing to GitHub, the **Build BAZZ APK** GitHub Action automatically compiles and publishes `BAZZ.apk` to the `latest` release (takes ~2–3 minutes on the first push). Once the green **Build APK** badge passes, clicking the button above downloads `BAZZ.apk` directly. In Google AI Studio, you can also download the APK anytime from **Settings → Export / APK**.
 
 ---
 
