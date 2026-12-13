@@ -208,9 +208,27 @@ fun NearbyFinderScreen(
         else -> null
     }
 
-    // Keep the moving directional arrow visible right up until touching distance (<= 0.35m or >= -43 dBm)
-    val isRightHere = (usingBluetoothMode && (activeReading?.filteredRssi ?: -100f) >= -43f) ||
-        (distanceMeters != null && distanceMeters <= 0.35f)
+    // Convert arrow into the glowing "here" dot ONLY when the phone is very near (practically touching)
+    // the earphone: sustained filtered RSSI >= -42 dBm (~20 cm), with hysteresis back to arrow below -46 dBm
+    // so a single noisy RF spike never flickers the arrow into a dot prematurely.
+    var isRightHere by remember { mutableStateOf(false) }
+    var veryCloseConsecutiveCount by remember { mutableStateOf(0) }
+    val currentFilteredRssi = activeReading?.filteredRssi
+    LaunchedEffect(currentFilteredRssi, usingBluetoothMode, activeReading?.lastSeenMs) {
+        if (!usingBluetoothMode || currentFilteredRssi == null) {
+            veryCloseConsecutiveCount = 0
+            isRightHere = false
+        } else if (currentFilteredRssi >= -42f) {
+            veryCloseConsecutiveCount++
+            if (veryCloseConsecutiveCount >= 2) {
+                isRightHere = true
+            }
+        } else if (currentFilteredRssi < -46f) {
+            veryCloseConsecutiveCount = 0
+            isRightHere = false
+        }
+    }
+
     val isAligned = hasArrowDirection && abs(rawRelativeAngle) <= 20f
     val isGettingClose = (usingBluetoothMode && (activeReading?.filteredRssi ?: -100f) >= -72f) ||
         (usingGpsMode && (gpsTarget?.distanceMeters ?: 999f) <= 15f)

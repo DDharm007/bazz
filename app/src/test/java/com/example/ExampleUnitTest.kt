@@ -6,6 +6,7 @@ import com.example.deviceengine.AncMode
 import com.example.integrations.oneplus.OnePlusAdapter
 import com.example.integrations.oneplus.OnePlusProtocol
 import com.example.integrations.oppo.OppoAdapter
+import com.example.locator.CompassEngine
 import com.example.locator.ProximityEngine
 import com.example.locator.ProximityZone
 import com.example.locator.RssiFilter
@@ -126,5 +127,49 @@ class ExampleUnitTest {
                 assertTrue("Missing 3D node '$node' in $relPath", jsonHeader.contains("\"$node\""))
             }
         }
+    }
+
+    @Test
+    fun `CompassEngine tilt-invariant azimuth stays consistent from flat to upright without 180 flip`() {
+        // Facing North (0°), flat on table: identity matrix
+        val flatNorth = floatArrayOf(
+            1f, 0f, 0f,
+            0f, 1f, 0f,
+            0f, 0f, 1f
+        )
+        assertEquals(0f, CompassEngine.computeTiltInvariantAzimuth(flatNorth)!!, 0.5f)
+
+        // Facing North (0°), tilted 45° upright (rotated +45° around +X axis)
+        val c45 = 0.70710677f
+        val tilted45North = floatArrayOf(
+            1f, 0f, 0f,
+            0f, c45, -c45,
+            0f, c45, c45
+        )
+        assertEquals(0f, CompassEngine.computeTiltInvariantAzimuth(tilted45North)!!, 0.5f)
+
+        // Facing North (0°), held completely upright 90° (screen facing South, rear camera facing North)
+        val uprightNorth = floatArrayOf(
+            1f, 0f, 0f,
+            0f, 0f, -1f,
+            0f, 1f, 0f
+        )
+        assertEquals(0f, CompassEngine.computeTiltInvariantAzimuth(uprightNorth)!!, 0.5f)
+
+        // Facing East (90°), held completely upright 90° (rear camera facing East: -Z_dev -> +X_world)
+        val uprightEast = floatArrayOf(
+            0f, 0f, -1f,
+            -1f, 0f, 0f,
+            0f, 1f, 0f
+        )
+        assertEquals(90f, CompassEngine.computeTiltInvariantAzimuth(uprightEast)!!, 0.5f)
+
+        // Facing West (270°), held completely upright 90° (rear camera facing West: -Z_dev -> -X_world)
+        val uprightWest = floatArrayOf(
+            0f, 0f, 1f,
+            1f, 0f, 0f,
+            0f, 1f, 0f
+        )
+        assertEquals(270f, CompassEngine.computeTiltInvariantAzimuth(uprightWest)!!, 0.5f)
     }
 }
