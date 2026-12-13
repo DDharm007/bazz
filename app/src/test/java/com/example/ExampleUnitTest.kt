@@ -7,6 +7,7 @@ import com.example.integrations.oneplus.OnePlusAdapter
 import com.example.integrations.oneplus.OnePlusProtocol
 import com.example.integrations.oppo.OppoAdapter
 import com.example.locator.CompassEngine
+import com.example.locator.DirectionalSignalTracker
 import com.example.locator.ProximityEngine
 import com.example.locator.ProximityZone
 import com.example.locator.RssiFilter
@@ -171,5 +172,49 @@ class ExampleUnitTest {
             0f, 1f, 0f
         )
         assertEquals(270f, CompassEngine.computeTiltInvariantAzimuth(uprightWest)!!, 0.5f)
+    }
+
+    @Test
+    fun `DirectionalSignalTracker ignores uninitialized 0-deg North and points back when walking away to door`() {
+        val tracker = DirectionalSignalTracker()
+
+        // 1. Before sensors are ready (headingReady = false, azimuth = 0°), must NOT lock to North!
+        val beforeReady = tracker.pushSample(filteredRssi = -52f, headingDeg = 0f, headingReady = false, nowMs = 1_000L)
+        assertNull(beforeReady.peakHeading)
+
+        // 2. Sensors ready: user starts near earbuds facing East (90°) and walks East toward the door.
+        // As they walk East (90°), signal drops from -54 dBm down to -66 dBm.
+        var t = 2_000L
+        val dropRssi = listOf(-54f, -56f, -59f, -62f, -65f, -68f)
+        var lastSnap = beforeReady
+        for (r in dropRssi) {
+            tracker.onUserMotionDetected(t)
+            lastSnap = tracker.pushSample(filteredRssi = r, headingDeg = 90f, headingReady = true, nowMs = t)
+            t += 400L
+        }
+
+        // Since user walked East (90°) and RSSI dropped, earbuds are BEHIND them -> West (270°), NOT North (0°)!
+        assertNotNull(lastSnap.peakHeading)
+        assertEquals(270f, lastSnap.peakHeading!!, 15f)
+    }
+
+    @Test
+    fun `DirectionalSignalTracker rebases at farther spot so stronger local direction wins over old close peak`() {
+        val tracker = DirectionalSignalTracker()
+        // Initially very close near desk facing South (180°) at -50 dBm
+        tracker.pushSample(-50f, headingDeg = 180f, headingReady = true, nowMs = 1_000L)
+
+        // Now user is at the door 4 seconds later, overall signal is around -72 dBm (much weaker than -50 dBm)
+        var t = 2_000L
+        repeat(10) {
+            tracker.pushSample(-74f, headingDeg = 180f, headingReady = true, nowMs = t)
+            t += 500L
+        }
+        // Now user turns toward East (90°) where earbuds actually are, getting -67 dBm (stronger at the door!)
+        tracker.pushSample(-67f, headingDeg = 90f, headingReady = true, nowMs = t)
+        val snap = tracker.pushSample(-66.5f, headingDeg = 90f, headingReady = true, nowMs = t + 300L)
+
+        assertNotNull(snap.peakHeading)
+        assertEquals(90f, snap.peakHeading!!, 15f)
     }
 }

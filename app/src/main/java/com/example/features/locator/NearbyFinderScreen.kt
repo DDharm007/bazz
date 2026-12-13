@@ -160,24 +160,16 @@ fun NearbyFinderScreen(
     val usingBluetoothMode = hasLiveBtSignal
     val usingGpsMode = !hasLiveBtSignal && gpsTarget != null
 
-    // Lock an immediate fallback world heading the moment live BT signal is detected so the arrow
-    // appears right away and responds continuously to gyroscope turns without stalling on a dot.
-    var initialSignalAnchorHeading by remember { mutableStateOf<Float?>(null) }
-    LaunchedEffect(usingBluetoothMode) {
-        if (usingBluetoothMode && initialSignalAnchorHeading == null) {
-            initialSignalAnchorHeading = compassState.azimuthDegrees
-        } else if (!usingBluetoothMode) {
-            initialSignalAnchorHeading = null
-        }
-    }
-
+    // NEVER anchor onto default 0° North before compassState.headingReady is true!
+    // Once CompassEngine receives real orientation + Bluetooth signal, strongestSignalHeading locks
+    // immediately and dynamically updates via walking RSSI gradient & local body-shadowing sweep.
     val targetHeadingDegrees: Float? = when {
-        usingBluetoothMode -> compassState.strongestSignalHeading ?: initialSignalAnchorHeading
-        usingGpsMode -> gpsTarget?.bearingDegrees
+        usingBluetoothMode && compassState.headingReady -> compassState.strongestSignalHeading
+        usingGpsMode && compassState.headingReady -> gpsTarget?.bearingDegrees
         else -> null
     }
 
-    val hasArrowDirection = targetHeadingDegrees != null && compassState.sensorsAvailable
+    val hasArrowDirection = targetHeadingDegrees != null && compassState.sensorsAvailable && compassState.headingReady
 
     val rawRelativeAngle = if (targetHeadingDegrees != null) {
         ((targetHeadingDegrees - compassState.azimuthDegrees + 540f) % 360f) - 180f
@@ -354,10 +346,7 @@ fun NearbyFinderScreen(
                         )
                     }
                     IconButton(
-                        onClick = {
-                            initialSignalAnchorHeading = compassState.azimuthDegrees
-                            onResetSweep()
-                        },
+                        onClick = onResetSweep,
                         modifier = Modifier
                             .size(38.dp)
                             .background(Color.Black.copy(alpha = 0.28f), CircleShape)
@@ -469,17 +458,16 @@ fun NearbyFinderScreen(
 
                 Text(
                     text = buildString {
-                        if (compassState.sensorsAvailable) {
+                        if (compassState.sensorsAvailable && compassState.headingReady) {
                             append(if (compassState.usingGyroscope) "Gyro " else "Compass ")
                             append("${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection}")
                         }
                         if (usingBluetoothMode) {
-                            val peakStr = targetHeadingDegrees?.let { " · Signal @ ${it.toInt()}°" }.orEmpty()
-                            append("$peakStr · Sweep ${compassState.sweepCoveragePercent}%")
+                            append(" · ${compassState.trackingHint}")
                         } else if (usingGpsMode) {
                             append(" · Guided by live phone GPS")
                         } else {
-                            append(" · Turn slowly 360° to lock signal")
+                            append(" · Turn slowly or walk to lock signal")
                         }
                     },
                     style = MaterialTheme.typography.bodySmall,

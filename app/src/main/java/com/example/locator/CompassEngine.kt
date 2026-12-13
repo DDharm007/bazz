@@ -10,39 +10,245 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.abs
 import kotlin.math.atan2
-import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
-import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class CompassHeadingState(
     val azimuthDegrees: Float = 0f,
     val cardinalDirection: String = "N",
     val sensorsAvailable: Boolean = true,
+    val headingReady: Boolean = false,
     val usingGyroscope: Boolean = false,
     val strongestSignalHeading: Float? = null,
     val strongestSignalRssi: Float? = null,
     val sweepCoveragePercent: Int = 0,
-    val hasDirectionalLock: Boolean = false
+    val hasDirectionalLock: Boolean = false,
+    val trackingHint: String = "Initializing sensors…"
 )
 
 /**
- * Tilt-invariant 60Hz Gyroscope + RotationVector heading engine with rock-solid Bluetooth
- * directional peak locking.
- *
- * Key fixes:
- * - Uses continuous blended forward vector `(+Y_device) + (-Z_device)` projected onto World East/North
- *   so azimuth NEVER flips 180° or jumps when tilting the phone between flat (0°) and upright (90°).
- * - Projects 3D gyroscope angular velocity onto World Up (`R[6], R[7], R[8]`) for zero-latency
- *   continuous turn tracking at any hand tilt angle.
- * - Uses 12 directional 30° wedges with multi-sample confirmation & hysteresis so random Bluetooth
- *   RSSI noise NEVER hijacks the locked earphone direction.
+ * Pure, testable directional signal solver combining:
+ * 1) Walking RSSI gradient (walking AWAY from earbuds -> arrow points 180° behind walking heading;
+ *    walking TOWARD earbuds -> arrow points straight ahead along walking heading).
+ * 2) Position-change automatic rebase (if you walk to a farther spot like a doorway where signal is
+ *    lower, stale close-range RSSI peaks are automatically rebased so local body-shadowing sweep works).
+ * 3) 12-wedge (30°) multi-sample body-shadowing peak lock with hysteresis so RF jitter doesn't cause
+ *    random jumping.
+ * 4) Strict guard: NEVER locks onto 0° (North) before a real sensor heading is initialized.
+ */
+class DirectionalSignalTracker {
+    private val wedgeCount = 12
+    private val wedgeRssi = FloatArray(wedgeCount) { Float.NaN }
+    private val wedgeSamples = IntArray(wedgeCount) { 0 }
+    private val wedgeLastMs = LongArray(wedgeCount) { 0L }
+
+    private var lockedWedgeIndex: Int = -1
+    var lockedPeakHeading: Float? = null
+        private set
+    var lockedPeakRssi: Float = -200f
+        private set
+    var trackingHint: String = "Turn slowly or walk a few steps"
+        private set
+
+    private data class TimedSample(val rssi: Float, val headingDeg: Float, val timeMs: Long, val wasMoving: Boolean)
+    private val recentWindow = ArrayDeque<TimedSample>()
+    private var lastMotionMs: Long = 0L
+
+    fun onUserMotionDetected(nowMs: Long = System.currentTimeMillis()) {
+        lastMotionMs = nowMs
+    }
+
+    fun reset() {
+        for (i in 0 until wedgeCount) {
+            wedgeRssi[i] = Float.NaN
+            wedgeSamples[i] = 0
+            wedgeLastMs[i] = 0L
+        }
+        recentWindow.clear()
+        lockedWedgeIndex = -1
+        lockedPeakHeading = null
+        lockedPeakRssi = -200f
+        trackingHint = "Turn slowly or walk a few steps"
+    }
+
+    /**
+     * Feeds a new filtered RSSI reading at the phone's verified real world heading [headingDeg].
+     * Returns updated (lockedPeakHeading, lockedPeakRssi, coveragePercent, trackingHint).
+     */
+    fun pushSample(
+        filteredRssi: Float,
+        headingDeg: Float,
+        headingReady: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): TrackerSnapshot {
+        // CRITICAL: Never lock onto default 0° North before the real compass/gyro sensor has reported!
+        if (!headingReady) {
+            return TrackerSnapshot(
+                peakHeading = lockedPeakHeading,
+                peakRssi = lockedPeakRssi.takeIf { it > -199f },
+                coveragePercent = 0,
+                hint = "Aligning compass & gyroscope…"
+            )
+        }
+
+        val isMoving = (nowMs - lastMotionMs) <= 2_500L
+        recentWindow.addLast(TimedSample(filteredRssi, headingDeg, nowMs, isMoving))
+        while (recentWindow.isNotEmpty() && (nowMs - recentWindow.first().timeMs) > 6_000L) {
+            recentWindow.removeFirst()
+        }
+
+        // STEP 1: Detect walking RSSI gradient (e.g. walking from earbuds toward the door!)
+        if (recentWindow.size >= 5) {
+            val oldest = recentWindow.first()
+            val newest = recentWindow.last()
+            val dt = newest.timeMs - oldest.timeMs
+            val rssiDelta = newest.rssi - oldest.rssi
+            val movingSamples = recentWindow.count { it.wasMoving }
+            // Check whether user walked roughly in one steady direction (heading spread < 55°)
+            val avgWalkHeading = newest.headingDeg
+            val steadyDirection = recentWindow.takeLast(5).all {
+                abs(CompassEngine.shortestSignedDelta(avgWalkHeading, it.headingDeg)) <= 55f
+            }
+
+            if (dt >= 1_200L && steadyDirection && (movingSamples >= 2 || abs(rssiDelta) >= 4.5f)) {
+                if (rssiDelta <= -3.0f) {
+                    // Signal dropped significantly while walking in avgWalkHeading -> earbuds are BEHIND us!
+                    val backHeading = (avgWalkHeading + 180f) % 360f
+                    rebaseForNewLocation(backHeading, newest.rssi, nowMs)
+                    trackingHint = "Walking away — pointing back toward earbuds"
+                } else if (rssiDelta >= 3.0f) {
+                    // Signal rose significantly while walking in avgWalkHeading -> earbuds are STRAIGHT AHEAD!
+                    rebaseForNewLocation(avgWalkHeading, newest.rssi, nowMs)
+                    trackingHint = "Getting closer — earbuds ahead"
+                }
+            }
+        }
+
+        // STEP 2: Auto-rebase if phone moved to a much farther spot (e.g. door) where all recent
+        // readings are >= 6 dBm weaker than the stale old peak, so old close-range RSSI never traps the arrow!
+        if (lockedPeakHeading != null && recentWindow.size >= 8) {
+            val recentSpanMs = recentWindow.last().timeMs - recentWindow.first().timeMs
+            val recentMax = recentWindow.maxOf { it.rssi }
+            if (recentSpanMs >= 3_500L && recentMax <= lockedPeakRssi - 6.0f) {
+                // Rebase wedges to current position's signal level while preserving last known general direction
+                for (i in 0 until wedgeCount) {
+                    if (!wedgeRssi[i].isNaN() && wedgeRssi[i] > recentMax + 3.0f) {
+                        wedgeRssi[i] = Float.NaN
+                        wedgeSamples[i] = 0
+                    }
+                }
+                lockedPeakRssi = recentMax
+                trackingHint = "Moved farther — turn slowly to re-lock direction"
+            }
+        }
+
+        // STEP 3: Update 12-wedge (30°) body-shadowing directional map at current location
+        val wedge = (((headingDeg / 30f).roundToInt()) % wedgeCount + wedgeCount) % wedgeCount
+        val prev = wedgeRssi[wedge]
+        val isStale = (nowMs - wedgeLastMs[wedge]) > 25_000L
+        val updatedRssi = if (prev.isNaN() || isStale) {
+            wedgeSamples[wedge] = 1
+            filteredRssi
+        } else {
+            wedgeSamples[wedge] = (wedgeSamples[wedge] + 1).coerceAtMost(20)
+            0.40f * filteredRssi + 0.60f * prev
+        }
+        wedgeRssi[wedge] = updatedRssi
+        wedgeLastMs[wedge] = nowMs
+
+        if (lockedPeakHeading == null) {
+            lockedWedgeIndex = wedge
+            lockedPeakHeading = headingDeg
+            lockedPeakRssi = updatedRssi
+            trackingHint = "Turn slowly 360° to pinpoint strongest signal"
+        } else if (wedge == lockedWedgeIndex) {
+            // Facing the currently locked direction: refresh its signal level smoothly
+            lockedPeakRssi = 0.35f * updatedRssi + 0.65f * lockedPeakRssi
+            if (updatedRssi >= lockedPeakRssi - 0.5f) {
+                val diff = CompassEngine.shortestSignedDelta(lockedPeakHeading!!, headingDeg)
+                lockedPeakHeading = (lockedPeakHeading!! + diff * 0.18f + 360f) % 360f
+            }
+        } else {
+            // Facing a different direction: switch lock when confirmed (>= 2 samples) and clearly stronger (+1.8 dBm)
+            val confirmed = wedgeSamples[wedge] >= 2
+            val clearlyStronger = updatedRssi >= (lockedPeakRssi + 1.8f)
+            if (confirmed && clearlyStronger) {
+                lockedWedgeIndex = wedge
+                lockedPeakRssi = updatedRssi
+                val center = (wedge * 30f) % 360f
+                lockedPeakHeading = if (abs(CompassEngine.shortestSignedDelta(center, headingDeg)) <= 15f) headingDeg else center
+                trackingHint = "Stronger signal locked"
+            }
+        }
+
+        // If user faced the old locked wedge again and it's now weaker than another recently confirmed wedge
+        if (lockedWedgeIndex >= 0 && wedge == lockedWedgeIndex && wedgeSamples[wedge] >= 2) {
+            var bestOtherWedge = -1
+            var bestOtherRssi = lockedPeakRssi + 2.5f
+            for (i in 0 until wedgeCount) {
+                if (i == lockedWedgeIndex) continue
+                val v = wedgeRssi[i]
+                if (!v.isNaN() && wedgeSamples[i] >= 2 && (nowMs - wedgeLastMs[i]) <= 20_000L && v > bestOtherRssi) {
+                    bestOtherRssi = v
+                    bestOtherWedge = i
+                }
+            }
+            if (bestOtherWedge >= 0) {
+                lockedWedgeIndex = bestOtherWedge
+                lockedPeakRssi = bestOtherRssi
+                lockedPeakHeading = (bestOtherWedge * 30f) % 360f
+                trackingHint = "Updated to strongest direction"
+            }
+        }
+
+        var covered = 0
+        for (i in 0 until wedgeCount) {
+            if (!wedgeRssi[i].isNaN() && (nowMs - wedgeLastMs[i]) <= 25_000L) covered++
+        }
+        val coveragePct = ((covered / wedgeCount.toFloat()) * 100f).roundToInt().coerceIn(8, 100)
+
+        return TrackerSnapshot(
+            peakHeading = lockedPeakHeading,
+            peakRssi = lockedPeakRssi,
+            coveragePercent = coveragePct,
+            hint = trackingHint
+        )
+    }
+
+    private fun rebaseForNewLocation(newTargetHeading: Float, currentRssi: Float, nowMs: Long) {
+        for (i in 0 until wedgeCount) {
+            wedgeRssi[i] = Float.NaN
+            wedgeSamples[i] = 0
+            wedgeLastMs[i] = 0L
+        }
+        val targetWedge = (((newTargetHeading / 30f).roundToInt()) % wedgeCount + wedgeCount) % wedgeCount
+        lockedWedgeIndex = targetWedge
+        lockedPeakHeading = newTargetHeading
+        lockedPeakRssi = currentRssi
+        wedgeRssi[targetWedge] = currentRssi
+        wedgeSamples[targetWedge] = 2
+        wedgeLastMs[targetWedge] = nowMs
+    }
+
+    data class TrackerSnapshot(
+        val peakHeading: Float?,
+        val peakRssi: Float?,
+        val coveragePercent: Int,
+        val hint: String
+    )
+}
+
+/**
+ * Tilt-invariant 60Hz Gyroscope + RotationVector heading engine paired with [DirectionalSignalTracker]
+ * and real step / linear-acceleration walking detection.
  */
 class CompassEngine(context: Context) : SensorEventListener {
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val rotationVector = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     private val gameRotationVector = sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
     private val gyroscope = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+    private val linearAcceleration = sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
     private val accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val magnetometer = sensorManager?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
 
@@ -52,23 +258,13 @@ class CompassEngine(context: Context) : SensorEventListener {
     private var hasGeo = false
     private val rotationMatrix = FloatArray(9)
 
-    // Continuous fused world heading in degrees [0, 360)
     private var fusedAzimuthDeg: Float = 0f
     private var headingInitialized = false
     private var hasRotationMatrix = false
     private var lastGyroTimestampNs: Long = 0L
     private var isRunning = false
 
-    // 12 directional 30-degree wedges for stable, noise-resistant signal peak locking
-    private val wedgeCount = 12
-    private val wedgeRssi = FloatArray(wedgeCount) { Float.NaN }
-    private val wedgeSamples = IntArray(wedgeCount) { 0 }
-    private val wedgeLastMs = LongArray(wedgeCount) { 0L }
-
-    // Locked target heading with hysteresis so arrow never jumps randomly to other directions
-    private var lockedWedgeIndex: Int = -1
-    private var lockedPeakHeading: Float? = null
-    private var lockedPeakRssi: Float = -200f
+    private val tracker = DirectionalSignalTracker()
 
     private val _state = MutableStateFlow(
         CompassHeadingState(
@@ -76,6 +272,7 @@ class CompassEngine(context: Context) : SensorEventListener {
                 gameRotationVector != null ||
                 gyroscope != null ||
                 (accelerometer != null && magnetometer != null),
+            headingReady = false,
             usingGyroscope = gyroscope != null || rotationVector != null || gameRotationVector != null
         )
     )
@@ -89,6 +286,9 @@ class CompassEngine(context: Context) : SensorEventListener {
 
         gyroscope?.let {
             sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        linearAcceleration?.let {
+            sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
 
         when {
@@ -112,135 +312,63 @@ class CompassEngine(context: Context) : SensorEventListener {
         sensorManager?.unregisterListener(this)
     }
 
-    /**
-     * Records a live Bluetooth RSSI sample at the phone's current world heading.
-     *
-     * Uses strict hysteresis and multi-sample wedge confirmation:
-     * - Locks immediately on initial reading so the arrow is live right away.
-     * - Only shifts the locked direction when another wedge is confirmed by >= 2 samples AND is
-     *   genuinely stronger by >= +2.0 dBm (or if the currently locked wedge itself was freshly
-     *   re-measured as noticeably weaker when facing it again).
-     * - Never decays the locked direction just from elapsed time, preventing random arrow drift!
-     */
     fun recordRssiAtCurrentHeading(filteredRssi: Float, nowMs: Long = System.currentTimeMillis()) {
         val current = _state.value
-        val heading = current.azimuthDegrees
-        val wedge = (((heading / 30f).roundToInt()) % wedgeCount + wedgeCount) % wedgeCount
-
-        val prev = wedgeRssi[wedge]
-        val isStale = (nowMs - wedgeLastMs[wedge]) > 45_000L
-        val updatedRssi = if (prev.isNaN() || isStale) {
-            wedgeSamples[wedge] = 1
-            filteredRssi
-        } else {
-            wedgeSamples[wedge] = (wedgeSamples[wedge] + 1).coerceAtMost(20)
-            0.35f * filteredRssi + 0.65f * prev
-        }
-        wedgeRssi[wedge] = updatedRssi
-        wedgeLastMs[wedge] = nowMs
-
-        if (lockedPeakHeading == null) {
-            // Initial lock on first valid Bluetooth signal
-            lockedWedgeIndex = wedge
-            lockedPeakHeading = heading
-            lockedPeakRssi = updatedRssi
-        } else if (wedge == lockedWedgeIndex) {
-            // User is currently facing the locked direction: keep its reference RSSI fresh
-            lockedPeakRssi = 0.30f * updatedRssi + 0.70f * lockedPeakRssi
-            // Gentle micro-refinement within the same wedge if signal is rising
-            if (updatedRssi >= lockedPeakRssi - 0.5f) {
-                val diff = shortestSignedDelta(lockedPeakHeading!!, heading)
-                lockedPeakHeading = (lockedPeakHeading!! + diff * 0.15f + 360f) % 360f
-            }
-        } else {
-            // User is facing a different direction: ONLY move the arrow if this direction is
-            // confirmed by >= 2 samples AND clearly stronger than the locked direction (+2.0 dBm)
-            val confirmed = wedgeSamples[wedge] >= 2
-            val clearlyStronger = updatedRssi >= (lockedPeakRssi + 2.0f)
-            if (confirmed && clearlyStronger) {
-                lockedWedgeIndex = wedge
-                lockedPeakRssi = updatedRssi
-                val targetCenter = (wedge * 30f) % 360f
-                val blendHeading = if (abs(shortestSignedDelta(targetCenter, heading)) <= 15f) heading else targetCenter
-                lockedPeakHeading = blendHeading
-            }
-        }
-
-        // Also check if user walked past the target (currently locked wedge was freshly re-measured
-        // much weaker than another recently confirmed wedge)
-        if (lockedWedgeIndex >= 0 && wedge == lockedWedgeIndex && wedgeSamples[wedge] >= 3) {
-            var bestOtherWedge = -1
-            var bestOtherRssi = lockedPeakRssi + 3.5f
-            for (i in 0 until wedgeCount) {
-                if (i == lockedWedgeIndex) continue
-                val v = wedgeRssi[i]
-                if (!v.isNaN() && wedgeSamples[i] >= 2 && (nowMs - wedgeLastMs[i]) <= 25_000L && v > bestOtherRssi) {
-                    bestOtherRssi = v
-                    bestOtherWedge = i
-                }
-            }
-            if (bestOtherWedge >= 0) {
-                lockedWedgeIndex = bestOtherWedge
-                lockedPeakRssi = bestOtherRssi
-                lockedPeakHeading = (bestOtherWedge * 30f) % 360f
-            }
-        }
-
-        var covered = 0
-        for (i in 0 until wedgeCount) {
-            if (!wedgeRssi[i].isNaN() && (nowMs - wedgeLastMs[i]) <= 45_000L) covered++
-        }
-        val coveragePct = ((covered / wedgeCount.toFloat()) * 100f).roundToInt().coerceIn(8, 100)
-
+        val snap = tracker.pushSample(
+            filteredRssi = filteredRssi,
+            headingDeg = current.azimuthDegrees,
+            headingReady = headingInitialized,
+            nowMs = nowMs
+        )
         _state.value = current.copy(
-            strongestSignalHeading = lockedPeakHeading,
-            strongestSignalRssi = lockedPeakRssi,
-            sweepCoveragePercent = coveragePct,
-            hasDirectionalLock = lockedPeakHeading != null
+            strongestSignalHeading = snap.peakHeading,
+            strongestSignalRssi = snap.peakRssi,
+            sweepCoveragePercent = snap.coveragePercent,
+            hasDirectionalLock = snap.peakHeading != null,
+            trackingHint = snap.hint
         )
     }
 
     fun resetBestHeading() {
-        for (i in 0 until wedgeCount) {
-            wedgeRssi[i] = Float.NaN
-            wedgeSamples[i] = 0
-            wedgeLastMs[i] = 0L
-        }
-        lockedWedgeIndex = -1
-        lockedPeakHeading = null
-        lockedPeakRssi = -200f
+        tracker.reset()
         _state.value = _state.value.copy(
             strongestSignalHeading = null,
             strongestSignalRssi = null,
             sweepCoveragePercent = 0,
-            hasDirectionalLock = false
+            hasDirectionalLock = false,
+            trackingHint = "Turn slowly or walk a few steps"
         )
     }
 
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                val mag = sqrt(
+                    event.values[0] * event.values[0] +
+                        event.values[1] * event.values[1] +
+                        event.values[2] * event.values[2]
+                )
+                // Walking cadence produces linear acceleration peaks > 1.35 m/s²
+                if (mag >= 1.35f) {
+                    tracker.onUserMotionDetected(System.currentTimeMillis())
+                }
+            }
+
             Sensor.TYPE_GYROSCOPE -> {
                 val ts = event.timestamp
-                if (lastGyroTimestampNs != 0L) {
+                if (lastGyroTimestampNs != 0L && headingInitialized) {
                     val dt = (ts - lastGyroTimestampNs) * 1e-9f
                     if (dt in 0.0001f..0.25f) {
                         val gx = event.values[0]
                         val gy = event.values[1]
                         val gz = event.values[2]
-                        // Project 3D gyroscope rate onto Earth's vertical +Z axis (row 2 of R)
-                        // so yaw rotation is 100% accurate at any hand tilt angle!
                         val omegaWorldUpRad = if (hasRotationMatrix) {
                             gx * rotationMatrix[6] + gy * rotationMatrix[7] + gz * rotationMatrix[8]
                         } else {
                             gz
                         }
                         val deltaDeg = Math.toDegrees((-omegaWorldUpRad * dt).toDouble()).toFloat()
-                        if (!headingInitialized) {
-                            fusedAzimuthDeg = (deltaDeg + 360f) % 360f
-                            headingInitialized = true
-                        } else {
-                            fusedAzimuthDeg = (fusedAzimuthDeg + deltaDeg + 360f) % 360f
-                        }
+                        fusedAzimuthDeg = (fusedAzimuthDeg + deltaDeg + 360f) % 360f
                         emitHeading(fusedAzimuthDeg)
                     }
                 }
@@ -289,8 +417,6 @@ class CompassEngine(context: Context) : SensorEventListener {
             fusedAzimuthDeg = anchorDeg
             headingInitialized = true
         } else {
-            // Complementary filter: 92% instant gyroscope + 8% magnetic/rotation-vector anchor
-            // keeps the arrow rock-steady with zero drift and zero magnetometer jitter!
             val blend = if (gyroscope != null) 0.08f else 0.22f
             val diff = shortestSignedDelta(fusedAzimuthDeg, anchorDeg)
             fusedAzimuthDeg = (fusedAzimuthDeg + diff * blend + 360f) % 360f
@@ -302,32 +428,22 @@ class CompassEngine(context: Context) : SensorEventListener {
         val current = _state.value
         _state.value = current.copy(
             azimuthDegrees = deg,
-            cardinalDirection = toCardinal(deg)
+            cardinalDirection = toCardinal(deg),
+            headingReady = headingInitialized
         )
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     companion object {
-        /**
-         * Computes a completely continuous, tilt-invariant compass azimuth [0, 360) from Android's
-         * 3x3 device-to-world ENU rotation matrix [r] (Row 0 = East, Row 1 = North, Row 2 = Up).
-         *
-         * Blends the phone's top-edge forward vector `+Y_device` `(r[1], r[4])` (dominant when held flat)
-         * with the rear-camera forward vector `-Z_device` `(-r[2], -r[5])` (dominant when held upright).
-         * Both point in the exact same horizontal direction at every normal hand pitch (0°..90°),
-         * completely eliminating the 45° remap jump and 180° vertical inversion bug!
-         */
         fun computeTiltInvariantAzimuth(r: FloatArray): Float? {
             if (r.size < 9) return null
-            // Screen normal world-Up component r[8]: > 0 when screen faces sky/user, < 0 when upside-down
             val east: Float
             val north: Float
             if (r[8] >= -0.15f) {
                 east = r[1] - r[2]
                 north = r[4] - r[5]
             } else {
-                // Phone tilted overhead / face-down
                 east = -r[1] - r[2]
                 north = -r[4] - r[5]
             }
