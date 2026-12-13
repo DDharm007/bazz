@@ -56,6 +56,7 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
     private var loudSoundLimiter: DynamicsProcessing? = null
     private var sleepPauseJob: Job? = null
     private var rssiPollJob: Job? = null
+    private val activeLocatorClients = mutableSetOf<String>()
 
     val settings: StateFlow<UserSettings> = app.preferences.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserSettings())
@@ -477,40 +478,73 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
         postFeedback(msg)
     }
 
-    // Locator & Precision Finding
-    fun startRadar() {
-        triggerSubtleHaptic()
+    // Locator & Precision Finding (client-scoped so navigation transitions NEVER kill active sensors!)
+    fun startRadar(clientId: String = "default") {
+        val wasEmpty = activeLocatorClients.isEmpty()
+        activeLocatorClients.add(clientId)
+
         val currentSession = session.value
-        app.bleRadar.startScanning(currentSession.address, currentSession.deviceName)
-        app.compassEngine.start()
-        app.locationProvider.startLiveLocationUpdates()
+        if (wasEmpty) {
+            triggerSubtleHaptic()
+            app.bleRadar.startScanning(currentSession.address, currentSession.deviceName)
+            app.compassEngine.start()
+            app.locationProvider.startLiveLocationUpdates()
 
-        rssiPollJob?.cancel()
-        rssiPollJob = viewModelScope.launch {
-            while (true) {
-                app.deviceManager.pollActiveGattRssi()
-                app.bleRadar.checkSignalTimeout()
-                radarState.value.activeReading?.let { reading ->
-                    if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
-                        app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
-                    }
+            // Seed compass peak immediately if we already have a fresh Bluetooth reading
+            radarState.value.activeReading?.let { reading ->
+                if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
+                    app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
                 }
-                delay(400)
             }
-        }
 
-        viewModelScope.launch {
-            app.repository.logActivity(
-                deviceAddress = currentSession.address,
-                deviceName = currentSession.deviceName,
-                eventType = "FIND_SESSION",
-                title = "Started Precision Finder",
-                detail = "Monitoring live Bluetooth RSSI, compass & GPS"
-            )
+            rssiPollJob?.cancel()
+            rssiPollJob = viewModelScope.launch {
+                while (true) {
+                    app.deviceManager.pollActiveGattRssi()
+                    app.bleRadar.checkSignalTimeout()
+                    radarState.value.activeReading?.let { reading ->
+                        if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
+                            app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
+                        }
+                    }
+                    delay(200)
+                }
+            }
+
+            viewModelScope.launch {
+                app.repository.logActivity(
+                    deviceAddress = currentSession.address,
+                    deviceName = currentSession.deviceName,
+                    eventType = "FIND_SESSION",
+                    title = "Started Precision Finder",
+                    detail = "Real-time gyroscope, compass & live Bluetooth RSSI"
+                )
+            }
+        } else {
+            // Ensure compass & polling are active even if transitioning between Locate and Precision Arrow
+            app.compassEngine.start()
+            app.deviceManager.pollActiveGattRssi()
+            radarState.value.activeReading?.let { reading ->
+                if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
+                    app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
+                }
+            }
         }
     }
 
-    fun stopRadar() {
+    fun stopRadar(clientId: String = "default") {
+        activeLocatorClients.remove(clientId)
+        if (activeLocatorClients.isEmpty()) {
+            rssiPollJob?.cancel()
+            rssiPollJob = null
+            app.bleRadar.stopScanning()
+            app.compassEngine.stop()
+            app.locationProvider.stopLiveLocationUpdates()
+        }
+    }
+
+    fun forceStopAllRadar() {
+        activeLocatorClients.clear()
         rssiPollJob?.cancel()
         rssiPollJob = null
         app.bleRadar.stopScanning()

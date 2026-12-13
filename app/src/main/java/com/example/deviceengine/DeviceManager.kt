@@ -392,13 +392,24 @@ class DeviceManager(
 
     /**
      * Requests a real-time hardware RSSI reading from the connected BluetoothGatt link.
-     * Returns true if a GATT readRemoteRssi() request was dispatched.
+     * If the earphones are connected via A2DP/HFP but GATT disconnected, quietly re-attaches GATT
+     * so live RSSI keeps streaming continuously.
      */
     @SuppressLint("MissingPermission")
     fun pollActiveGattRssi(): Boolean {
-        val gatt = activeGatt ?: return false
-        if (!gattConnected || !PermissionManager.hasBluetoothConnect(context)) return false
-        return runCatching { gatt.readRemoteRssi() }.getOrDefault(false)
+        if (!PermissionManager.hasBluetoothConnect(context)) return false
+        val gatt = activeGatt
+        if (gatt != null && gattConnected) {
+            return runCatching { gatt.readRemoteRssi() }.getOrDefault(false)
+        }
+        val current = _session.value
+        if (current.connectionStatus == ConnectionStatus.CONNECTED && !current.address.isNullOrBlank()) {
+            val dev = runCatching { btAdapter?.getRemoteDevice(current.address) }.getOrNull()
+            if (dev != null && activeGatt == null) {
+                connectGatt(dev, autoConnect = false)
+            }
+        }
+        return false
     }
 
     @SuppressLint("MissingPermission")

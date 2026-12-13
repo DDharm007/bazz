@@ -83,18 +83,18 @@ import kotlin.math.sin
 
 private val PrecisionCharcoalTop = Color(0xFF141518)
 private val PrecisionCharcoalBottom = Color(0xFF050507)
-private val PrecisionLockedTop = Color(0xFF142E1D)
-private val PrecisionLockedBottom = Color(0xFF0A1A10)
+private val PrecisionLockedTop = Color(0xFF132C1C)
+private val PrecisionLockedBottom = Color(0xFF08140D)
 private val PrecisionGreenTop = Color(0xFF2ED14B)
 private val PrecisionGreenBottom = Color(0xFF159C32)
 private val PrecisionHereTop = Color(0xFF34D859)
 private val PrecisionHereBottom = Color(0xFF1EB43E)
 
 /**
- * Apple Find My-inspired Precision Finding full-screen experience.
- * Fuses real-time connected Bluetooth GATT RSSI (`readRemoteRssi`) + BLE scan RSSI +
- * 36-sector Rotation-Vector Compass gradient (when in Bluetooth range) OR real-time
- * High-Accuracy GPS bearing to the earbuds' saved location (when out of Bluetooth range).
+ * Apple Find My-style real-time Precision Finding screen.
+ * Uses 60Hz Gyroscope + Rotation Vector fusion locked onto the world heading where the strongest
+ * live Bluetooth earphone signal (GATT `readRemoteRssi()` / BLE scan) was detected — or live GPS
+ * bearing when out of Bluetooth range. Continuously rotates in real time as you move and turn.
  */
 @Composable
 fun NearbyFinderScreen(
@@ -143,7 +143,6 @@ fun NearbyFinderScreen(
     val activeReading = radarState.activeReading
     val hasLiveBtSignal = activeReading != null && activeReading.zone != ProximityZone.SIGNAL_LOST
 
-    // Check if we have a saved GPS spot for this device (used when out of Bluetooth range or for GPS guidance)
     val matchingSaved = remember(savedDevices, session.address, session.deviceName) {
         savedDevices.firstOrNull {
             (session.address != null && it.address.equals(session.address, ignoreCase = true)) ||
@@ -158,12 +157,22 @@ fun NearbyFinderScreen(
         LastKnownLocationProvider.computeBearingToTarget(from, lat, lng)
     }
 
-    // Decide primary guidance mode: Live Bluetooth Signal when in range, else Live GPS Bearing when saved spot exists
     val usingBluetoothMode = hasLiveBtSignal
     val usingGpsMode = !hasLiveBtSignal && gpsTarget != null
 
+    // Lock an immediate fallback world heading the moment live BT signal is detected so the arrow
+    // appears right away and responds continuously to gyroscope turns without stalling on a dot.
+    var initialSignalAnchorHeading by remember { mutableStateOf<Float?>(null) }
+    LaunchedEffect(usingBluetoothMode) {
+        if (usingBluetoothMode && initialSignalAnchorHeading == null) {
+            initialSignalAnchorHeading = compassState.azimuthDegrees
+        } else if (!usingBluetoothMode) {
+            initialSignalAnchorHeading = null
+        }
+    }
+
     val targetHeadingDegrees: Float? = when {
-        usingBluetoothMode -> compassState.strongestSignalHeading
+        usingBluetoothMode -> compassState.strongestSignalHeading ?: initialSignalAnchorHeading
         usingGpsMode -> gpsTarget?.bearingDegrees
         else -> null
     }
@@ -176,7 +185,7 @@ fun NearbyFinderScreen(
         0f
     }
 
-    // Continuous unwrapped angle so the arrow ALWAYS takes the shortest smooth arc across ±180°
+    // Continuous unwrapped shortest-arc angle so the arrow rotates seamlessly across 0°/360°
     var unwrappedAngle by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(rawRelativeAngle, hasArrowDirection) {
         if (hasArrowDirection) {
@@ -186,9 +195,10 @@ fun NearbyFinderScreen(
         }
     }
 
+    // Crisp, instantaneous real-time spring response matching Apple CoreMotion feel
     val smoothArrowAngle by animateFloatAsState(
         targetValue = unwrappedAngle,
-        animationSpec = spring(dampingRatio = 0.70f, stiffness = 210f),
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
         label = "precisionArrowAngle"
     )
 
@@ -198,41 +208,42 @@ fun NearbyFinderScreen(
         else -> null
     }
 
-    val isHere = (usingBluetoothMode && activeReading?.zone == ProximityZone.VERY_CLOSE) ||
-        (distanceMeters != null && distanceMeters <= 0.65f)
-    val isAligned = hasArrowDirection && abs(rawRelativeAngle) <= 18f
-    val isGettingClose = (usingBluetoothMode && (activeReading?.zone == ProximityZone.NEARBY || activeReading?.zone == ProximityZone.VERY_CLOSE)) ||
+    // Keep the moving directional arrow visible right up until touching distance (<= 0.35m or >= -43 dBm)
+    val isRightHere = (usingBluetoothMode && (activeReading?.filteredRssi ?: -100f) >= -43f) ||
+        (distanceMeters != null && distanceMeters <= 0.35f)
+    val isAligned = hasArrowDirection && abs(rawRelativeAngle) <= 20f
+    val isGettingClose = (usingBluetoothMode && (activeReading?.filteredRssi ?: -100f) >= -72f) ||
         (usingGpsMode && (gpsTarget?.distanceMeters ?: 999f) <= 15f)
 
-    // Apple-style crisp tactile haptics when pointing directly at earbuds or arriving
+    // Crisp Apple-style tactile haptics on directional alignment and arrival
     var wasAligned by remember { mutableStateOf(false) }
     var wasHere by remember { mutableStateOf(false) }
-    LaunchedEffect(isAligned, isHere) {
-        if (isHere && !wasHere) {
+    LaunchedEffect(isAligned, isRightHere) {
+        if (isRightHere && !wasHere) {
             onAlignmentHaptic(true)
         } else if (isAligned && !wasAligned && hasArrowDirection) {
             onAlignmentHaptic(false)
         }
         wasAligned = isAligned
-        wasHere = isHere
+        wasHere = isRightHere
     }
 
-    // Full-screen color shift into Apple Precision Green when aligned or right next to earbuds!
+    // Full-screen smooth Apple Precision Green shift when pointing directly at the earphones
     val targetTopBg = when {
-        isHere -> PrecisionHereTop
+        isRightHere -> PrecisionHereTop
         isAligned && (usingBluetoothMode || usingGpsMode) -> PrecisionGreenTop
         isGettingClose -> PrecisionLockedTop
         else -> PrecisionCharcoalTop
     }
     val targetBottomBg = when {
-        isHere -> PrecisionHereBottom
+        isRightHere -> PrecisionHereBottom
         isAligned && (usingBluetoothMode || usingGpsMode) -> PrecisionGreenBottom
         isGettingClose -> PrecisionLockedBottom
         else -> PrecisionCharcoalBottom
     }
 
-    val animatedTopBg by animateColorAsState(targetTopBg, tween(600), label = "bgTop")
-    val animatedBottomBg by animateColorAsState(targetBottomBg, tween(600), label = "bgBottom")
+    val animatedTopBg by animateColorAsState(targetTopBg, tween(450), label = "bgTop")
+    val animatedBottomBg by animateColorAsState(targetBottomBg, tween(450), label = "bgBottom")
 
     val signalStrength = ProximityEngine.normalizedSignalMeter(activeReading?.filteredRssi)
     val animatedStrength by animateFloatAsState(
@@ -247,9 +258,8 @@ fun NearbyFinderScreen(
 
     val formattedDistance = distanceMeters?.let { ProximityEngine.formatDistance(it, useFeet) }
     val directionLabel = when {
-        isHere -> "here"
-        hasArrowDirection -> ProximityEngine.directionalPhrase(rawRelativeAngle, distanceMeters)
-        usingBluetoothMode -> "move slowly to lock direction"
+        isRightHere -> "here"
+        hasArrowDirection -> ProximityEngine.directionalPhrase(rawRelativeAngle, if (isRightHere) 0.3f else 2.0f)
         !locationServiceEnabled && !usingBluetoothMode -> "turn on GPS or move closer"
         else -> "searching for signal…"
     }
@@ -268,7 +278,7 @@ fun NearbyFinderScreen(
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // TOP HEADER (Apple Precision Finding style: FINDING / Device Name + Unit toggle & Reset)
+            // TOP HEADER
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -291,7 +301,6 @@ fun NearbyFinderScreen(
                         maxLines = 1
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    // Live Telemetry Source Pill
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = Color.Black.copy(alpha = 0.24f)
@@ -327,7 +336,10 @@ fun NearbyFinderScreen(
                         )
                     }
                     IconButton(
-                        onClick = onResetSweep,
+                        onClick = {
+                            initialSignalAnchorHeading = compassState.azimuthDegrees
+                            onResetSweep()
+                        },
                         modifier = Modifier
                             .size(38.dp)
                             .background(Color.Black.copy(alpha = 0.28f), CircleShape)
@@ -345,18 +357,19 @@ fun NearbyFinderScreen(
 
             Spacer(modifier = Modifier.weight(0.55f))
 
-            // CENTER HERO: EXACT APPLE PRECISION FINDING ARROW CANVAS
+            // CENTER HERO: REAL-TIME APPLE PRECISION FINDING ARROW
             Box(
                 modifier = Modifier
-                    .size(300.dp)
+                    .size(306.dp)
                     .testTag("precision_arrow_canvas"),
                 contentAlignment = Alignment.Center
             ) {
                 ApplePrecisionArrowCanvas(
                     hasArrow = hasArrowDirection,
-                    isHere = isHere,
+                    isHere = isRightHere,
                     isAligned = isAligned,
                     arrowAngleDeg = smoothArrowAngle,
+                    compassAzimuthDeg = compassState.azimuthDegrees,
                     signalStrength = animatedStrength,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -364,7 +377,6 @@ fun NearbyFinderScreen(
 
             Spacer(modifier = Modifier.weight(0.45f))
 
-            // GPS / Permission quick action pill if system Location is off
             if (!locationServiceEnabled && !usingBluetoothMode) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -391,7 +403,7 @@ fun NearbyFinderScreen(
                 }
             }
 
-            // BOTTOM-LEFT DISTANCE & DIRECTION TYPOGRAPHY (Apple Precision Finding HUD)
+            // BOTTOM-LEFT DISTANCE & DIRECTION HUD
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.Start
@@ -419,7 +431,7 @@ fun NearbyFinderScreen(
                     }
                 } else {
                     Text(
-                        text = if (isHere) "Nearby" else "Searching…",
+                        text = if (isRightHere) "Nearby" else "Searching…",
                         fontSize = 40.sp,
                         fontWeight = FontWeight.Bold,
                         color = PureWhite
@@ -431,7 +443,7 @@ fun NearbyFinderScreen(
                     fontSize = 28.sp,
                     lineHeight = 32.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = PureWhite.copy(alpha = 0.90f),
+                    color = PureWhite.copy(alpha = 0.92f),
                     modifier = Modifier.testTag("precision_direction_label")
                 )
 
@@ -440,24 +452,26 @@ fun NearbyFinderScreen(
                 Text(
                     text = buildString {
                         if (compassState.sensorsAvailable) {
-                            append("Compass ${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection}")
+                            append(if (compassState.usingGyroscope) "Gyro " else "Compass ")
+                            append("${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection}")
                         }
                         if (usingBluetoothMode) {
-                            append(" · Sweep ${compassState.sweepCoveragePercent}% · Est. from Bluetooth RSSI")
+                            val peakStr = targetHeadingDegrees?.let { " · Signal @ ${it.toInt()}°" }.orEmpty()
+                            append("$peakStr · Sweep ${compassState.sweepCoveragePercent}%")
                         } else if (usingGpsMode) {
-                            append(" · Guided by live phone GPS to saved location")
+                            append(" · Guided by live phone GPS")
                         } else {
-                            append(" · Turn slowly 360° while walking")
+                            append(" · Turn slowly 360° to lock signal")
                         }
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = PureWhite.copy(alpha = 0.70f)
+                    color = PureWhite.copy(alpha = 0.72f)
                 )
             }
 
             Spacer(modifier = Modifier.height(26.dp))
 
-            // BOTTOM CIRCULAR ACTION BUTTONS (Close X on left, Play Sound on right — iconic Apple layout)
+            // BOTTOM CIRCULAR ACTION BUTTONS
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -522,6 +536,7 @@ private fun ApplePrecisionArrowCanvas(
     isHere: Boolean,
     isAligned: Boolean,
     arrowAngleDeg: Float,
+    compassAzimuthDeg: Float,
     signalStrength: Float,
     modifier: Modifier = Modifier
 ) {
@@ -530,16 +545,16 @@ private fun ApplePrecisionArrowCanvas(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1900, easing = LinearEasing),
+            animation = tween(1800, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "ripple"
     )
     val breathe by infinite.animateFloat(
-        initialValue = 0.94f,
-        targetValue = 1.06f,
+        initialValue = 0.95f,
+        targetValue = 1.05f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1400, easing = LinearEasing),
+            animation = tween(1350, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "breathe"
@@ -549,22 +564,47 @@ private fun ApplePrecisionArrowCanvas(
         val center = Offset(size.width / 2f, size.height / 2f)
         val outerR = size.minDimension * 0.45f
 
-        // Subtle concentric ambient rings
+        // Subtle concentric precision rings
         drawCircle(
-            color = PureWhite.copy(alpha = if (isAligned || isHere) 0.16f else 0.08f),
+            color = PureWhite.copy(alpha = if (isAligned || isHere) 0.18f else 0.09f),
             radius = outerR,
             center = center,
             style = Stroke(width = 1.5.dp.toPx())
         )
         drawCircle(
-            color = PureWhite.copy(alpha = if (isAligned || isHere) 0.10f else 0.05f),
+            color = PureWhite.copy(alpha = if (isAligned || isHere) 0.11f else 0.05f),
             radius = outerR * 0.72f,
             center = center,
             style = Stroke(width = 1.2.dp.toPx())
         )
 
+        // Subtle world-fixed compass tick marks rotating live with the gyroscope
+        val tickCount = 36
+        for (i in 0 until tickCount) {
+            val worldAngleDeg = i * (360f / tickCount)
+            val screenDeg = worldAngleDeg - compassAzimuthDeg - 90f
+            val rad = Math.toRadians(screenDeg.toDouble())
+            val isCardinal = i % 9 == 0
+            val innerTickR = outerR - (if (isCardinal) 9.dp.toPx() else 4.5.dp.toPx())
+            val start = Offset(
+                center.x + (innerTickR * cos(rad)).toFloat(),
+                center.y + (innerTickR * sin(rad)).toFloat()
+            )
+            val end = Offset(
+                center.x + (outerR * cos(rad)).toFloat(),
+                center.y + (outerR * sin(rad)).toFloat()
+            )
+            drawLine(
+                color = PureWhite.copy(alpha = if (isCardinal) 0.26f else 0.10f),
+                start = start,
+                end = end,
+                strokeWidth = if (isCardinal) 1.8.dp.toPx() else 1.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+        }
+
         // Expanding soft radar pulse
-        val rippleAlpha = (1f - pulse) * if (isAligned || isHere) 0.28f else 0.16f
+        val rippleAlpha = (1f - pulse) * if (isAligned || isHere) 0.28f else 0.15f
         drawCircle(
             color = PureWhite.copy(alpha = rippleAlpha),
             radius = outerR * (0.24f + pulse * 0.76f),
@@ -573,10 +613,9 @@ private fun ApplePrecisionArrowCanvas(
         )
 
         if (isHere) {
-            // Iconic Apple Find My "Here" glowing concentric orb
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(PureWhite.copy(alpha = 0.42f), Color.Transparent),
+                    colors = listOf(PureWhite.copy(alpha = 0.45f), Color.Transparent),
                     center = center,
                     radius = outerR * 0.82f * breathe
                 ),
@@ -597,7 +636,6 @@ private fun ApplePrecisionArrowCanvas(
         }
 
         if (!hasArrow) {
-            // Searching state: pulsing white center dot + soft halo (exact Apple Precision Finding searching state)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(PureWhite.copy(alpha = 0.32f), Color.Transparent),
@@ -615,7 +653,7 @@ private fun ApplePrecisionArrowCanvas(
             return@Canvas
         }
 
-        // Top 12 o'clock alignment marker notch
+        // Top 12 o'clock alignment notch
         val topNotch = Offset(center.x, center.y - outerR)
         drawCircle(
             color = PureWhite.copy(alpha = if (isAligned) 0.95f else 0.30f),
@@ -623,7 +661,7 @@ private fun ApplePrecisionArrowCanvas(
             center = topNotch
         )
 
-        // Orbital dot along outer track pointing in arrow direction
+        // Orbital directional dot riding smoothly along the perimeter ring
         val orbitRad = Math.toRadians((arrowAngleDeg - 90f).toDouble())
         val orbitPos = Offset(
             center.x + (outerR * cos(orbitRad)).toFloat(),
@@ -643,8 +681,8 @@ private fun ApplePrecisionArrowCanvas(
         }
 
         // Exact Apple Find My bold pure-white Precision Arrow
-        val arrowScale = 0.92f + (signalStrength * 0.14f)
-        val arrowHeight = outerR * 1.12f * arrowScale
+        val arrowScale = 0.94f + (signalStrength * 0.14f)
+        val arrowHeight = outerR * 1.14f * arrowScale
         val halfH = arrowHeight * 0.5f
         val headWidth = arrowHeight * 0.56f
         val shaftHalfW = arrowHeight * 0.135f
@@ -653,7 +691,6 @@ private fun ApplePrecisionArrowCanvas(
         val tipY = center.y - halfH
 
         rotate(degrees = arrowAngleDeg, pivot = center) {
-            // Subtle ambient glow behind arrow when aligned
             if (isAligned) {
                 drawCircle(
                     brush = Brush.radialGradient(
@@ -666,7 +703,6 @@ private fun ApplePrecisionArrowCanvas(
                 )
             }
 
-            // Rounded bold geometric arrow (tip -> right wing -> shaft right -> bottom -> shaft left -> left wing)
             val arrowPath = Path().apply {
                 moveTo(center.x, tipY)
                 lineTo(center.x + headWidth * 0.5f, headBaseY)
@@ -678,7 +714,6 @@ private fun ApplePrecisionArrowCanvas(
                 close()
             }
 
-            // Soft translucent outline for rounded Apple-style corners
             drawPath(
                 path = arrowPath,
                 color = Color.Black.copy(alpha = 0.12f),

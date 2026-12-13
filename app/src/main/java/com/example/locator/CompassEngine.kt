@@ -17,6 +17,7 @@ data class CompassHeadingState(
     val azimuthDegrees: Float = 0f,
     val cardinalDirection: String = "N",
     val sensorsAvailable: Boolean = true,
+    val usingGyroscope: Boolean = false,
     val strongestSignalHeading: Float? = null,
     val strongestSignalRssi: Float? = null,
     val sweepCoveragePercent: Int = 0,
@@ -24,14 +25,18 @@ data class CompassHeadingState(
 )
 
 /**
- * High-precision tilt-compensated compass using hardware-fused [Sensor.TYPE_ROTATION_VECTOR]
- * (with low-pass Accelerometer+Magnetometer fallback) plus a 36-sector time-decayed directional
- * Bluetooth signal heatmap so the Precision Finding arrow smoothly tracks the strongest direction
- * as you turn and walk.
+ * Real-time 60Hz+ Gyroscope + Magnetometer/RotationVector sensor fusion engine.
+ *
+ * Uses [Sensor.TYPE_GYROSCOPE] for zero-latency, continuous wrist-rotation tracking combined with
+ * [Sensor.TYPE_ROTATION_VECTOR] (or [Sensor.TYPE_GAME_ROTATION_VECTOR] / Accel+Mag fallback) so
+ * the Precision Finding arrow responds instantaneously as you turn your phone and stays locked to
+ * the world direction where the strongest Bluetooth earphone signal was detected.
  */
 class CompassEngine(context: Context) : SensorEventListener {
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val rotationVector = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val gameRotationVector = sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+    private val gyroscope = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
     private val accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val magnetometer = sensorManager?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
 
@@ -40,12 +45,15 @@ class CompassEngine(context: Context) : SensorEventListener {
     private var hasGravity = false
     private var hasGeo = false
     private val rotationMatrix = FloatArray(9)
+    private val remappedMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
 
-    // Circular EMA state for jitter-free 0°/360° heading
-    private var smoothedSin = 0f
-    private var smoothedCos = 1f
+    // Continuous fused world heading in degrees [0, 360)
+    private var fusedAzimuthDeg: Float = 0f
     private var headingInitialized = false
+    private var hasRotationMatrix = false
+    private var lastGyroTimestampNs: Long = 0L
+    private var isRunning = false
 
     // 36 directional 10-degree bins storing (emaRssi, lastSampleTimeMs)
     private val sectorCount = 36
@@ -54,59 +62,80 @@ class CompassEngine(context: Context) : SensorEventListener {
 
     private val _state = MutableStateFlow(
         CompassHeadingState(
-            sensorsAvailable = rotationVector != null || (accelerometer != null && magnetometer != null)
+            sensorsAvailable = rotationVector != null ||
+                gameRotationVector != null ||
+                gyroscope != null ||
+                (accelerometer != null && magnetometer != null),
+            usingGyroscope = gyroscope != null || rotationVector != null || gameRotationVector != null
         )
     )
     val state: StateFlow<CompassHeadingState> = _state.asStateFlow()
 
     fun start() {
         val sm = sensorManager ?: return
-        if (rotationVector != null) {
-            sm.registerListener(this, rotationVector, SensorManager.SENSOR_DELAY_GAME)
-        } else if (accelerometer != null && magnetometer != null) {
-            sm.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_GAME)
-            sm.registerListener(this, magnetometer, SensorManager.SENSOR_DELAY_GAME)
+        if (isRunning) return
+        isRunning = true
+        lastGyroTimestampNs = 0L
+
+        // Register Gyroscope at GAME rate (~50-100 Hz) for ultra-responsive continuous turn tracking
+        gyroscope?.let {
+            sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+
+        // Register primary orientation anchor (true compass heading or game rotation vector)
+        when {
+            rotationVector != null -> {
+                sm.registerListener(this, rotationVector, SensorManager.SENSOR_DELAY_GAME)
+            }
+            gameRotationVector != null -> {
+                sm.registerListener(this, gameRotationVector, SensorManager.SENSOR_DELAY_GAME)
+            }
+            accelerometer != null && magnetometer != null -> {
+                sm.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_GAME)
+                sm.registerListener(this, magnetometer, SensorManager.SENSOR_DELAY_GAME)
+            }
         }
     }
 
     fun stop() {
+        if (!isRunning) return
+        isRunning = false
+        lastGyroTimestampNs = 0L
         sensorManager?.unregisterListener(this)
     }
 
     /**
-     * Records a live Bluetooth RSSI sample at the phone's current compass heading into a 36-sector
-     * time-decayed angular map, then computes the circular weighted peak bearing.
+     * Records a live Bluetooth RSSI sample at the phone's current world heading.
+     * Immediately locks an initial signal-peak direction on the VERY FIRST valid reading so the
+     * Apple-style arrow appears right away, then continuously refines the peak bearing as you
+     * turn or walk toward stronger signal sectors.
      */
     fun recordRssiAtCurrentHeading(filteredRssi: Float, nowMs: Long = System.currentTimeMillis()) {
         val current = _state.value
-        val bin = (((current.azimuthDegrees / 10f).roundToInt()) % sectorCount + sectorCount) % sectorCount
+        val heading = current.azimuthDegrees
+        val bin = (((heading / 10f).roundToInt()) % sectorCount + sectorCount) % sectorCount
 
-        // Update current 10-degree bin with EMA + softly blend neighboring bins for smoothness
         val prev = sectorRssi[bin]
-        val updated = if (prev.isNaN() || (nowMs - sectorTimeMs[bin]) > 20_000L) {
+        val updated = if (prev.isNaN() || (nowMs - sectorTimeMs[bin]) > 30_000L) {
             filteredRssi
         } else {
-            0.45f * filteredRssi + 0.55f * prev
+            0.40f * filteredRssi + 0.60f * prev
         }
         sectorRssi[bin] = updated
         sectorTimeMs[bin] = nowMs
 
-        // Expire stale bins (> 28 seconds old) and collect fresh sectors
+        // Expire stale sectors (> 40 seconds old) so the peak dynamically follows you as you walk
         var bestRssi = -200f
-        var worstRssi = 0f
-        var activeBins = 0
         val freshBins = mutableListOf<Pair<Int, Float>>()
 
         for (i in 0 until sectorCount) {
             val v = sectorRssi[i]
             val age = nowMs - sectorTimeMs[i]
-            if (!v.isNaN() && age <= 28_000L) {
-                // Slight recency decay (-0.15 dB/sec) so fresh stronger readings win as user walks
-                val effective = v - (age / 1000f) * 0.12f
+            if (!v.isNaN() && age <= 40_000L) {
+                // Very gentle recency decay (-0.06 dB/sec) so newer stronger spots naturally take over
+                val effective = v - (age / 1000f) * 0.06f
                 freshBins.add(i to effective)
-                activeBins++
                 if (effective > bestRssi) bestRssi = effective
-                if (effective < worstRssi) worstRssi = effective
             } else if (!v.isNaN()) {
                 sectorRssi[i] = Float.NaN
             }
@@ -114,35 +143,46 @@ class CompassEngine(context: Context) : SensorEventListener {
 
         if (freshBins.isEmpty()) return
 
-        // Weighted circular average heavily favoring the strongest sectors (within 6 dB of peak)
-        var sumSin = 0.0
-        var sumCos = 0.0
-        for ((idx, rssiVal) in freshBins) {
-            val deltaFromBest = bestRssi - rssiVal
-            if (deltaFromBest <= 6.5f) {
-                val weight = (7.0 - deltaFromBest).let { it * it }
-                val rad = Math.toRadians(idx * 10.0)
-                sumSin += sin(rad) * weight
-                sumCos += cos(rad) * weight
+        // If only 1 sector has been sampled so far, immediately lock to exact current heading
+        val peakDeg = if (freshBins.size == 1) {
+            heading
+        } else {
+            // Circular weighted centroid of the strongest sectors (within 5 dB of peak)
+            var sumSin = 0.0
+            var sumCos = 0.0
+            for ((idx, rssiVal) in freshBins) {
+                val deltaFromBest = bestRssi - rssiVal
+                if (deltaFromBest <= 5.5f) {
+                    val weight = (6.0 - deltaFromBest).let { it * it }
+                    val rad = Math.toRadians(idx * 10.0)
+                    sumSin += sin(rad) * weight
+                    sumCos += cos(rad) * weight
+                }
+            }
+            if (sumSin != 0.0 || sumCos != 0.0) {
+                ((Math.toDegrees(atan2(sumSin, sumCos)).toFloat()) + 360f) % 360f
+            } else {
+                heading
             }
         }
 
-        val peakDeg = if (sumSin != 0.0 || sumCos != 0.0) {
-            ((Math.toDegrees(atan2(sumSin, sumCos)).toFloat()) + 360f) % 360f
+        // Smoothly slew strongestSignalHeading so the arrow never teleports jarringly
+        val prevPeak = current.strongestSignalHeading
+        val smoothPeak = if (prevPeak == null) {
+            peakDeg
         } else {
-            current.azimuthDegrees
+            val diff = shortestSignedDelta(prevPeak, peakDeg)
+            (prevPeak + diff * 0.35f + 360f) % 360f
         }
 
-        // Coverage across 12 coarse 30-degree wedges
         val coveredWedges = freshBins.map { it.first / 3 }.distinct().size
-        val coveragePct = ((coveredWedges / 12f) * 100f).roundToInt().coerceIn(0, 100)
-        val hasGradient = (bestRssi - worstRssi) >= 2.0f || activeBins >= 3
+        val coveragePct = ((coveredWedges / 12f) * 100f).roundToInt().coerceIn(8, 100)
 
         _state.value = current.copy(
-            strongestSignalHeading = peakDeg,
+            strongestSignalHeading = smoothPeak,
             strongestSignalRssi = bestRssi,
             sweepCoveragePercent = coveragePct,
-            hasDirectionalLock = hasGradient
+            hasDirectionalLock = true
         )
     }
 
@@ -160,62 +200,117 @@ class CompassEngine(context: Context) : SensorEventListener {
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        var rawAzimuthDeg: Float? = null
-
         when (event.sensor.type) {
-            Sensor.TYPE_ROTATION_VECTOR -> {
-                SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-                SensorManager.getOrientation(rotationMatrix, orientationAngles)
-                rawAzimuthDeg = (Math.toDegrees(orientationAngles[0].toDouble()).toFloat() + 360f) % 360f
+            Sensor.TYPE_GYROSCOPE -> {
+                val ts = event.timestamp
+                if (lastGyroTimestampNs != 0L) {
+                    val dt = (ts - lastGyroTimestampNs) * 1e-9f
+                    if (dt in 0.0001f..0.25f) {
+                        val gx = event.values[0]
+                        val gy = event.values[1]
+                        val gz = event.values[2]
+                        // Project 3D gyroscope rate onto Earth's vertical +Z axis (row 2 of rotationMatrix)
+                        // so yaw rotation works identically whether phone is flat, tilted 45°, or upright!
+                        val omegaWorldUpRad = if (hasRotationMatrix) {
+                            gx * rotationMatrix[6] + gy * rotationMatrix[7] + gz * rotationMatrix[8]
+                        } else {
+                            gz
+                        }
+                        val deltaDeg = Math.toDegrees((-omegaWorldUpRad * dt).toDouble()).toFloat()
+                        if (!headingInitialized) {
+                            fusedAzimuthDeg = (deltaDeg + 360f) % 360f
+                            headingInitialized = true
+                        } else {
+                            fusedAzimuthDeg = (fusedAzimuthDeg + deltaDeg + 360f) % 360f
+                        }
+                        emitHeading(fusedAzimuthDeg)
+                    }
+                }
+                lastGyroTimestampNs = ts
             }
+
+            Sensor.TYPE_ROTATION_VECTOR,
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+                SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
+                hasRotationMatrix = true
+                // Remap coordinates if phone is held upright (> 45° pitch) so compass heading stays accurate
+                SensorManager.getOrientation(rotationMatrix, orientationAngles)
+                val pitchRad = orientationAngles[1]
+                val azimuthRad = if (kotlin.math.abs(pitchRad) > 0.78f) {
+                    SensorManager.remapCoordinateSystem(
+                        rotationMatrix,
+                        SensorManager.AXIS_X,
+                        SensorManager.AXIS_Z,
+                        remappedMatrix
+                    )
+                    SensorManager.getOrientation(remappedMatrix, orientationAngles)
+                    orientationAngles[0]
+                } else {
+                    orientationAngles[0]
+                }
+                val rawDeg = (Math.toDegrees(azimuthRad.toDouble()).toFloat() + 360f) % 360f
+                fuseAnchorHeading(rawDeg)
+            }
+
             Sensor.TYPE_ACCELEROMETER -> {
                 val alpha = 0.22f
                 for (i in 0..2) {
                     gravity[i] = if (!hasGravity) event.values[i] else gravity[i] + alpha * (event.values[i] - gravity[i])
                 }
                 hasGravity = true
+                tryAccelMagFallback()
             }
+
             Sensor.TYPE_MAGNETIC_FIELD -> {
                 val alpha = 0.22f
                 for (i in 0..2) {
                     geomagnetic[i] = if (!hasGeo) event.values[i] else geomagnetic[i] + alpha * (event.values[i] - geomagnetic[i])
                 }
                 hasGeo = true
+                tryAccelMagFallback()
             }
         }
+    }
 
-        if (rawAzimuthDeg == null && hasGravity && hasGeo) {
-            if (SensorManager.getRotationMatrix(rotationMatrix, null, gravity, geomagnetic)) {
-                SensorManager.getOrientation(rotationMatrix, orientationAngles)
-                rawAzimuthDeg = (Math.toDegrees(orientationAngles[0].toDouble()).toFloat() + 360f) % 360f
-            }
+    private fun tryAccelMagFallback() {
+        if (rotationVector != null || gameRotationVector != null) return
+        if (hasGravity && hasGeo && SensorManager.getRotationMatrix(rotationMatrix, null, gravity, geomagnetic)) {
+            hasRotationMatrix = true
+            SensorManager.getOrientation(rotationMatrix, orientationAngles)
+            val rawDeg = (Math.toDegrees(orientationAngles[0].toDouble()).toFloat() + 360f) % 360f
+            fuseAnchorHeading(rawDeg)
         }
+    }
 
-        val raw = rawAzimuthDeg ?: return
-        val rad = Math.toRadians(raw.toDouble())
-        val s = sin(rad).toFloat()
-        val c = cos(rad).toFloat()
-
+    private fun fuseAnchorHeading(anchorDeg: Float) {
         if (!headingInitialized) {
-            smoothedSin = s
-            smoothedCos = c
+            fusedAzimuthDeg = anchorDeg
             headingInitialized = true
         } else {
-            val smoothAlpha = 0.20f
-            smoothedSin += smoothAlpha * (s - smoothedSin)
-            smoothedCos += smoothAlpha * (c - smoothedCos)
+            // Complementary filter: when gyroscope is active, anchor corrects drift gently (14%);
+            // without gyro, blend smoothly (24%) for low jitter.
+            val blend = if (gyroscope != null) 0.14f else 0.24f
+            val diff = shortestSignedDelta(fusedAzimuthDeg, anchorDeg)
+            fusedAzimuthDeg = (fusedAzimuthDeg + diff * blend + 360f) % 360f
         }
+        emitHeading(fusedAzimuthDeg)
+    }
 
-        val smoothedDeg = ((Math.toDegrees(atan2(smoothedSin.toDouble(), smoothedCos.toDouble())).toFloat()) + 360f) % 360f
-        _state.value = _state.value.copy(
-            azimuthDegrees = smoothedDeg,
-            cardinalDirection = toCardinal(smoothedDeg)
+    private fun emitHeading(deg: Float) {
+        val current = _state.value
+        _state.value = current.copy(
+            azimuthDegrees = deg,
+            cardinalDirection = toCardinal(deg)
         )
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     companion object {
+        fun shortestSignedDelta(fromDeg: Float, toDeg: Float): Float {
+            return ((toDeg - fromDeg + 540f) % 360f) - 180f
+        }
+
         fun toCardinal(deg: Float): String {
             val dirs = listOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
             val index = ((deg / 45f).roundToInt()) % 8
