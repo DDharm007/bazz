@@ -67,8 +67,39 @@ class BazzApplication : Application() {
         compassEngine = CompassEngine(this)
         deviceManager.onLiveGattRssi = { addr, name, rssi ->
             bleRadar.pushConnectedGattRssi(addr, name, rssi)
-            bleRadar.state.value.activeReading?.let { reading ->
+            val rs = bleRadar.state.value
+            rs.activeReading?.let { reading ->
                 compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi, reading.sourceLabel)
+            }
+            rs.primaryBudReading?.let { primary ->
+                val secondary = rs.secondaryBudReading
+                if (secondary != null) {
+                    compassEngine.recordComponentRssi(
+                        component = com.example.locator.TrackedComponent.LEFT_BUD,
+                        filteredRssi = primary.filteredRssi,
+                        sourceKey = primary.sourceLabel,
+                        radioLinkType = com.example.locator.RadioLinkType.DEDICATED_RADIO
+                    )
+                    compassEngine.recordComponentRssi(
+                        component = com.example.locator.TrackedComponent.RIGHT_BUD,
+                        filteredRssi = secondary.filteredRssi,
+                        sourceKey = secondary.sourceLabel,
+                        radioLinkType = com.example.locator.RadioLinkType.DEDICATED_RADIO
+                    )
+                } else {
+                    compassEngine.recordComponentRssi(
+                        component = com.example.locator.TrackedComponent.LEFT_BUD,
+                        filteredRssi = primary.filteredRssi,
+                        sourceKey = primary.sourceLabel,
+                        radioLinkType = com.example.locator.RadioLinkType.SHARED_TWS_LINK
+                    )
+                    compassEngine.recordComponentRssi(
+                        component = com.example.locator.TrackedComponent.RIGHT_BUD,
+                        filteredRssi = primary.filteredRssi,
+                        sourceKey = primary.sourceLabel,
+                        radioLinkType = com.example.locator.RadioLinkType.SHARED_TWS_LINK
+                    )
+                }
             }
         }
         deviceManager.onConnectedAddressesChanged = { connectedAddrs ->

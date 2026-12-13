@@ -47,6 +47,7 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
     val discoveryState = app.deviceDiscovery.state
     val radarState = app.bleRadar.state
     val compassState = app.compassEngine.state
+    val multiTargetState = app.compassEngine.multiTargetState
     val livePhoneLocation = app.locationProvider.liveLocation
     val locationServiceEnabled = app.locationProvider.locationServiceEnabled
     val headTrackingState = app.headTrackingEngine.state
@@ -490,28 +491,88 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
             app.compassEngine.start()
             app.locationProvider.startLiveLocationUpdates()
 
-            // Seed compass peak immediately if we already have a fresh Bluetooth reading
-            var lastFedTimestampMs = 0L
-            radarState.value.activeReading?.let { reading ->
-                if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
-                    lastFedTimestampMs = reading.lastSeenMs
-                    app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi, reading.sourceLabel)
+            // Seed compass & multi-target trackers immediately if we already have fresh Bluetooth readings
+            var lastFedActiveMs = 0L
+            var lastFedPrimaryMs = 0L
+            var lastFedSecondaryMs = 0L
+            var lastFedCaseMs = 0L
+
+            fun syncRadarComponents() {
+                val rs = radarState.value
+                rs.activeReading?.let { reading ->
+                    if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST &&
+                        reading.lastSeenMs != lastFedActiveMs
+                    ) {
+                        lastFedActiveMs = reading.lastSeenMs
+                        app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi, reading.sourceLabel)
+                    }
+                }
+                val primary = rs.primaryBudReading
+                val secondary = rs.secondaryBudReading
+                if (primary != null && primary.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
+                    if (primary.lastSeenMs != lastFedPrimaryMs) {
+                        lastFedPrimaryMs = primary.lastSeenMs
+                        val linkType = if (secondary != null) {
+                            com.example.locator.RadioLinkType.DEDICATED_RADIO
+                        } else {
+                            com.example.locator.RadioLinkType.SHARED_TWS_LINK
+                        }
+                        app.compassEngine.recordComponentRssi(
+                            component = com.example.locator.TrackedComponent.LEFT_BUD,
+                            filteredRssi = primary.filteredRssi,
+                            sourceKey = primary.sourceLabel,
+                            radioLinkType = linkType
+                        )
+                        if (secondary == null) {
+                            app.compassEngine.recordComponentRssi(
+                                component = com.example.locator.TrackedComponent.RIGHT_BUD,
+                                filteredRssi = primary.filteredRssi,
+                                sourceKey = primary.sourceLabel,
+                                radioLinkType = com.example.locator.RadioLinkType.SHARED_TWS_LINK
+                            )
+                        }
+                    }
+                } else {
+                    app.compassEngine.markComponentNotDetected(com.example.locator.TrackedComponent.LEFT_BUD)
+                    if (secondary == null) {
+                        app.compassEngine.markComponentNotDetected(com.example.locator.TrackedComponent.RIGHT_BUD)
+                    }
+                }
+                if (secondary != null && secondary.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
+                    if (secondary.lastSeenMs != lastFedSecondaryMs) {
+                        lastFedSecondaryMs = secondary.lastSeenMs
+                        app.compassEngine.recordComponentRssi(
+                            component = com.example.locator.TrackedComponent.RIGHT_BUD,
+                            filteredRssi = secondary.filteredRssi,
+                            sourceKey = secondary.sourceLabel,
+                            radioLinkType = com.example.locator.RadioLinkType.DEDICATED_RADIO
+                        )
+                    }
+                }
+                val caseReading = rs.caseReading
+                if (caseReading != null && caseReading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
+                    if (caseReading.lastSeenMs != lastFedCaseMs) {
+                        lastFedCaseMs = caseReading.lastSeenMs
+                        app.compassEngine.recordComponentRssi(
+                            component = com.example.locator.TrackedComponent.CHARGING_CASE,
+                            filteredRssi = caseReading.filteredRssi,
+                            sourceKey = caseReading.sourceLabel,
+                            radioLinkType = com.example.locator.RadioLinkType.DEDICATED_RADIO
+                        )
+                    }
+                } else {
+                    app.compassEngine.markComponentNotDetected(com.example.locator.TrackedComponent.CHARGING_CASE)
                 }
             }
+
+            syncRadarComponents()
 
             rssiPollJob?.cancel()
             rssiPollJob = viewModelScope.launch {
                 while (true) {
                     app.deviceManager.pollActiveGattRssi()
                     app.bleRadar.checkSignalTimeout()
-                    radarState.value.activeReading?.let { reading ->
-                        if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST &&
-                            reading.lastSeenMs != lastFedTimestampMs
-                        ) {
-                            lastFedTimestampMs = reading.lastSeenMs
-                            app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi, reading.sourceLabel)
-                        }
-                    }
+                    syncRadarComponents()
                     delay(200)
                 }
             }
@@ -522,7 +583,7 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
                     deviceName = currentSession.deviceName,
                     eventType = "FIND_SESSION",
                     title = "Started Precision Finder",
-                    detail = "Real-time gyroscope, compass & live Bluetooth RSSI"
+                    detail = "Multi-target Left, Right & Case Bluetooth Precision Finder"
                 )
             }
         } else {
@@ -557,10 +618,21 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
         app.locationProvider.stopLiveLocationUpdates()
     }
 
+    fun selectFinderTargetMode(mode: com.example.locator.FinderTargetMode) {
+        triggerSubtleHaptic()
+        app.bleRadar.setTargetMode(mode)
+        app.compassEngine.setTargetMode(mode)
+    }
+
+    fun toggleComponentFound(component: com.example.locator.TrackedComponent) {
+        triggerAlignmentHaptic(strong = true)
+        app.compassEngine.toggleFoundComponent(component)
+    }
+
     fun resetPrecisionCompass() {
         triggerSubtleHaptic()
         app.compassEngine.resetBestHeading()
-        postFeedback("Sweep recalibrated — turn slowly 360° to lock signal direction.")
+        postFeedback("Sweep recalibrated — turn slowly around to lock direction.")
     }
 
     fun startLiveLocationOnly() {

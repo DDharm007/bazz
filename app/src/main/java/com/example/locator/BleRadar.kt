@@ -26,6 +26,7 @@ data class RadarTargetReading(
     val zone: ProximityZone,
     val history: List<Float>,
     val sourceLabel: String = "BLE Beacon",
+    val isCaseBeacon: Boolean = false,
     val lastSeenMs: Long
 )
 
@@ -35,18 +36,22 @@ data class BleRadarState(
     val hasScanPermission: Boolean = false,
     val trackedAddress: String? = null,
     val trackedName: String? = null,
+    val targetMode: FinderTargetMode = FinderTargetMode.ALL,
     val activeReading: RadarTargetReading? = null,
+    val primaryBudReading: RadarTargetReading? = null,
+    val secondaryBudReading: RadarTargetReading? = null,
+    val caseReading: RadarTargetReading? = null,
     val nearbyBeacons: List<RadarTargetReading> = emptyList(),
-    val statusMessage: String = "Tap Start Finder to monitor live Bluetooth signal."
+    val statusMessage: String = "Tap Start Finder to monitor your OnePlus Nord earbuds."
 )
 
 /**
- * Live Bluetooth locator separating Connected GATT RSSI (`readRemoteRssi()`) from BLE Advertisement
- * scanning into isolated Kalman filters and maps.
+ * Strict OnePlus Nord Bluetooth locator separating:
+ * 1) Connected Earbud GATT RSSI (`primaryBudReading`) — NEVER overwritten by the Charging Case!
+ * 2) Distinct Secondary Earbud BLE RSSI (`secondaryBudReading`) — when dual-radio / LE Audio emits a 2nd MAC.
+ * 3) Charging Case BLE Fast Pair (`0xFE2C`) / Case advertisement (`caseReading`).
  *
- * CRITICAL: Connected earbuds often emit BLE advertisements at 10–18 dB lower TX power than the active
- * connected Bluetooth GATT link. Keeping them strictly separated prevents 15 dB source-flip jumps
- * that would otherwise corrupt directional finding.
+ * Completely ignores all non-OnePlus-Nord household appliances (TVs, speakers, watches, phones, etc.).
  */
 class BleRadar(
     private val context: Context,
@@ -66,20 +71,35 @@ class BleRadar(
 
     private var scanCallback: ScanCallback? = null
 
+    fun setTargetMode(mode: FinderTargetMode) {
+        val current = _state.value
+        val resolved = resolveComponentReadings(current.trackedAddress, mode)
+        _state.value = current.copy(
+            targetMode = mode,
+            activeReading = resolved.active,
+            primaryBudReading = resolved.primaryBud,
+            secondaryBudReading = resolved.secondaryBud,
+            caseReading = resolved.caseBeacon
+        )
+    }
+
     fun setTrackedDevice(address: String?, name: String? = null) {
         val current = _state.value
         val resolvedName = name ?: current.trackedName
-        val resolvedActive = resolveActiveReading(address, resolvedName)
+        val resolved = resolveComponentReadings(address, current.targetMode)
         _state.value = current.copy(
             trackedAddress = address,
             trackedName = resolvedName,
-            activeReading = resolvedActive
+            activeReading = resolved.active,
+            primaryBudReading = resolved.primaryBud,
+            secondaryBudReading = resolved.secondaryBud,
+            caseReading = resolved.caseBeacon
         )
     }
 
     /**
      * Ingests a real hardware RSSI reading from [android.bluetooth.BluetoothGatt.readRemoteRssi]
-     * for the currently connected earphones using its own dedicated Kalman filter.
+     * for the currently connected OnePlus Nord earbuds (Earbud radio — NEVER the case!).
      */
     fun pushConnectedGattRssi(address: String, name: String, rssi: Int) {
         if (!OnePlusNordDeviceFilter.isOnePlusNordEarbuds(name)) return
@@ -101,19 +121,26 @@ class BleRadar(
             zone = zone,
             history = filtered.history,
             sourceLabel = SOURCE_GATT,
+            isCaseBeacon = false,
             lastSeenMs = now
         )
         gattReadings[key] = reading
 
+        val current = _state.value
+        val resolved = resolveComponentReadings(address, current.targetMode)
         val sortedNearby = buildNearbyList(now)
 
-        _state.value = _state.value.copy(
+        _state.value = current.copy(
             bluetoothEnabled = true,
             trackedAddress = address,
             trackedName = name,
-            activeReading = reading,
+            activeReading = resolved.active,
+            primaryBudReading = resolved.primaryBud,
+            secondaryBudReading = resolved.secondaryBud,
+            caseReading = resolved.caseBeacon,
             nearbyBeacons = sortedNearby,
-            statusMessage = "$name · ${reading.filteredRssi.toInt()} dBm (Live Bluetooth)"
+            statusMessage = resolved.active?.let { "${it.name} · ${it.filteredRssi.toInt()} dBm (${it.sourceLabel})" }
+                ?: "$name · ${reading.filteredRssi.toInt()} dBm (Earbuds)"
         )
     }
 
@@ -136,7 +163,7 @@ class BleRadar(
                 isScanning = false,
                 hasScanPermission = false,
                 bluetoothEnabled = btOn,
-                statusMessage = "Bluetooth scan permission is required to locate nearby earbuds."
+                statusMessage = "Bluetooth scan permission is required to locate your OnePlus Nord earbuds."
             )
             return
         }
@@ -145,7 +172,7 @@ class BleRadar(
                 isScanning = false,
                 hasScanPermission = true,
                 bluetoothEnabled = false,
-                statusMessage = "Bluetooth is turned off. Enable Bluetooth to locate nearby earbuds."
+                statusMessage = "Bluetooth is turned off. Enable Bluetooth to locate your OnePlus Nord earbuds."
             )
             return
         }
@@ -187,14 +214,18 @@ class BleRadar(
 
         runCatching {
             scanner.startScan(null, settings, callback)
+            val resolved = resolveComponentReadings(targetAddress, _state.value.targetMode)
             _state.value = _state.value.copy(
                 isScanning = true,
                 hasScanPermission = true,
                 bluetoothEnabled = true,
                 trackedAddress = targetAddress,
                 trackedName = targetName,
-                activeReading = resolveActiveReading(targetAddress, targetName),
-                statusMessage = "Listening for live Bluetooth signal…"
+                activeReading = resolved.active,
+                primaryBudReading = resolved.primaryBud,
+                secondaryBudReading = resolved.secondaryBud,
+                caseReading = resolved.caseBeacon,
+                statusMessage = "Listening for OnePlus Nord earbuds & case…"
             )
         }.onFailure {
             _state.value = _state.value.copy(
@@ -227,15 +258,36 @@ class BleRadar(
             current.trackedAddress.equals(address, ignoreCase = true)
         val matchesOnePlusNord = OnePlusNordDeviceFilter.isOnePlusNordEarbuds(rawName)
 
+        // Inspect Google Fast Pair 0xFE2C service data & manufacturer data
+        val record = result.scanRecord
+        val fe2c = record?.getServiceData(ParcelUuid(OnePlusProtocol.FAST_PAIR_SERVICE_UUID))
+        val mfgMap = mutableMapOf<Int, ByteArray>()
+        if (record != null) {
+            val sparse = record.manufacturerSpecificData
+            for (i in 0 until sparse.size()) {
+                mfgMap[sparse.keyAt(i)] = sparse.valueAt(i)
+            }
+        }
+        val parsedFastPair = OnePlusProtocol.parseFastPairBattery(fe2c)
+        val hasCaseTelemetry = fe2c != null && (parsedFastPair?.caseBattery != null || parsedFastPair?.lidOpen != null)
+
         // Strictly ignore ALL other household Bluetooth appliances (TVs, speakers, watches, phones, etc.)!
         if (!matchesOnePlusNord && !matchesTrackedAddr) return
 
         val name = rawName?.takeIf { it.isNotBlank() } ?: current.trackedName ?: "OnePlus Nord Buds"
         val now = System.currentTimeMillis()
-        val filter = bleFilters.getOrPut(key) { RssiFilter(processNoiseQ = 0.75f, measurementNoiseR = 6.2f) }
+        val filter = bleFilters.getOrPut(key) { RssiFilter(processNoiseQ = 0.40f, measurementNoiseR = 7.2f) }
         val filtered = filter.pushSample(result.rssi, now)
         val zone = ProximityEngine.classify(filtered.filteredRssi, filtered.trend, now, now)
         val distMeters = ProximityEngine.estimateDistanceMeters(filtered.filteredRssi, txPowerAt1m = -59f)
+
+        // Classify whether this BLE advertisement comes from the Charging Case vs an Earbud:
+        // On OnePlus Nord Buds, Fast Pair 0xFE2C case frames or a separate RPA MAC while GATT is connected
+        // identify the Charging Case advertisement cleanly!
+        val hasActiveGatt = gattReadings.values.any { (now - it.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS }
+        val isDifferentFromGattMac = !current.trackedAddress.isNullOrBlank() &&
+            !current.trackedAddress.equals(address, ignoreCase = true)
+        val isCaseBeacon = hasCaseTelemetry || (fe2c != null) || (hasActiveGatt && isDifferentFromGattMac)
 
         val reading = RadarTargetReading(
             address = address,
@@ -247,32 +299,26 @@ class BleRadar(
             trend = filtered.trend,
             zone = zone,
             history = filtered.history,
-            sourceLabel = SOURCE_BLE_ADV,
+            sourceLabel = if (isCaseBeacon) SOURCE_CASE_BLE else SOURCE_BLE_ADV,
+            isCaseBeacon = isCaseBeacon,
             lastSeenMs = now
         )
         bleReadings[key] = reading
 
-        // Inspect Google Fast Pair 0xFE2C service data & manufacturer data for battery frames
-        val record = result.scanRecord
-        if (record != null) {
-            val fe2c = record.getServiceData(ParcelUuid(OnePlusProtocol.FAST_PAIR_SERVICE_UUID))
-            val mfgMap = mutableMapOf<Int, ByteArray>()
-            val sparse = record.manufacturerSpecificData
-            for (i in 0 until sparse.size()) {
-                mfgMap[sparse.keyAt(i)] = sparse.valueAt(i)
-            }
-            if (fe2c != null || mfgMap.isNotEmpty()) {
-                onBatteryAdvDetected(address, name, fe2c, mfgMap)
-            }
+        if (fe2c != null || mfgMap.isNotEmpty()) {
+            onBatteryAdvDetected(address, name, fe2c, mfgMap)
         }
 
-        val active = resolveActiveReading(current.trackedAddress, current.trackedName)
+        val resolved = resolveComponentReadings(current.trackedAddress, current.targetMode)
         val sortedNearby = buildNearbyList(now)
 
         _state.value = current.copy(
-            activeReading = active,
+            activeReading = resolved.active,
+            primaryBudReading = resolved.primaryBud,
+            secondaryBudReading = resolved.secondaryBud,
+            caseReading = resolved.caseBeacon,
             nearbyBeacons = sortedNearby,
-            statusMessage = active?.let { "${it.name} · ${it.filteredRssi.toInt()} dBm (${it.sourceLabel})" }
+            statusMessage = resolved.active?.let { "${it.name} · ${it.filteredRssi.toInt()} dBm (${it.sourceLabel})" }
                 ?: "Waiting for OnePlus Nord earbuds signal…"
         )
     }
@@ -292,47 +338,69 @@ class BleRadar(
         return merged.values.sortedByDescending { it.filteredRssi }.take(5)
     }
 
-    private fun resolveActiveReading(trackedAddress: String?, trackedName: String?): RadarTargetReading? {
-        val now = System.currentTimeMillis()
-        // 1. ALWAYS prefer a fresh Connected GATT reading for OnePlus Nord first!
-        if (!trackedAddress.isNullOrBlank()) {
-            val gattExact = gattReadings[trackedAddress.uppercase()]
-            if (gattExact != null && (now - gattExact.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS) {
-                return gattExact
-            }
-        }
-        val anyFreshGatt = gattReadings.values
-            .filter { (now - it.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS }
-            .firstOrNull { OnePlusNordDeviceFilter.isOnePlusNordEarbuds(it.name) }
-        if (anyFreshGatt != null) return anyFreshGatt
+    private data class ResolvedComponents(
+        val active: RadarTargetReading?,
+        val primaryBud: RadarTargetReading?,
+        val secondaryBud: RadarTargetReading?,
+        val caseBeacon: RadarTargetReading?
+    )
 
-        // 2. Fallback to BLE Advertisements strictly for OnePlus Nord only (NEVER other appliances!)
-        if (!trackedAddress.isNullOrBlank()) {
-            val bleExact = bleReadings[trackedAddress.uppercase()]
-            if (bleExact != null && (now - bleExact.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS) {
-                return bleExact
-            }
-        }
-        val nordBleMatch = bleReadings.values
+    private fun resolveComponentReadings(
+        trackedAddress: String?,
+        mode: FinderTargetMode
+    ): ResolvedComponents {
+        val now = System.currentTimeMillis()
+
+        // 1. Primary Earbud: connected GATT link (guaranteed earbud radio, never the case!)
+        val freshGatt = trackedAddress?.uppercase()?.let { gattReadings[it] }
+            ?.takeIf { (now - it.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS }
+            ?: gattReadings.values
+                .filter { (now - it.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS }
+                .firstOrNull { OnePlusNordDeviceFilter.isOnePlusNordEarbuds(it.name) }
+
+        val freshBleNord = bleReadings.values
             .filter { (now - it.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS }
             .filter { OnePlusNordDeviceFilter.isOnePlusNordEarbuds(it.name) }
-            .maxByOrNull { it.filteredRssi }
-        if (nordBleMatch != null) return nordBleMatch
 
-        // 3. Preserve most recent tracked OnePlus Nord reading even if aging out (never switch to another appliance)
-        if (!trackedAddress.isNullOrBlank()) {
-            gattReadings[trackedAddress.uppercase()]?.let { return it }
-            bleReadings[trackedAddress.uppercase()]?.let { return it }
+        // 2. Charging Case: BLE advertisements flagged as Case / Fast Pair 0xFE2C
+        val freshCase = freshBleNord
+            .filter { it.isCaseBeacon }
+            .maxByOrNull { it.filteredRssi }
+
+        // 3. Non-case Earbud BLE advertisements (e.g. if earbuds aren't GATT-connected yet or emit 2 distinct bud MACs)
+        val nonCaseBleBuds = freshBleNord
+            .filter { !it.isCaseBeacon }
+            .sortedByDescending { it.filteredRssi }
+
+        val primaryBud = freshGatt ?: nonCaseBleBuds.firstOrNull()
+        val secondaryBud = nonCaseBleBuds.firstOrNull { cand ->
+            primaryBud != null && !cand.address.equals(primaryBud.address, ignoreCase = true)
         }
-        return null
+
+        val active: RadarTargetReading? = when (mode) {
+            FinderTargetMode.CHARGING_CASE -> freshCase
+            FinderTargetMode.BUDS_ONLY,
+            FinderTargetMode.LEFT_BUD -> primaryBud
+            FinderTargetMode.RIGHT_BUD -> secondaryBud ?: primaryBud
+            FinderTargetMode.ALL -> primaryBud ?: freshCase
+        }
+
+        return ResolvedComponents(
+            active = active,
+            primaryBud = primaryBud,
+            secondaryBud = secondaryBud,
+            caseBeacon = freshCase
+        )
     }
 
     fun checkSignalTimeout(nowMs: Long = System.currentTimeMillis()) {
-        val active = _state.value.activeReading ?: return
-        if (nowMs - active.lastSeenMs > ProximityEngine.SIGNAL_TIMEOUT_MS &&
+        val current = _state.value
+        val active = current.activeReading
+        if (active != null &&
+            nowMs - active.lastSeenMs > ProximityEngine.SIGNAL_TIMEOUT_MS &&
             active.zone != ProximityZone.SIGNAL_LOST
         ) {
-            _state.value = _state.value.copy(
+            _state.value = current.copy(
                 activeReading = active.copy(zone = ProximityZone.SIGNAL_LOST)
             )
         }
@@ -340,7 +408,8 @@ class BleRadar(
 
     companion object {
         const val SOURCE_GATT = "Live Bluetooth Link"
-        const val SOURCE_BLE_ADV = "BLE Advertisement"
+        const val SOURCE_BLE_ADV = "Earbud BLE"
+        const val SOURCE_CASE_BLE = "Case BLE Beacon"
         private const val GATT_PRIORITY_WINDOW_MS = 3_000L
     }
 }

@@ -13,6 +13,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GpsOff
 import androidx.compose.material.icons.rounded.Refresh
@@ -57,16 +59,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -78,10 +86,14 @@ import com.example.deviceengine.ActiveDeviceSession
 import com.example.locator.BleRadar
 import com.example.locator.BleRadarState
 import com.example.locator.CompassHeadingState
+import com.example.locator.ComponentTrackSnapshot
+import com.example.locator.FinderTargetMode
 import com.example.locator.LastKnownLocationProvider
+import com.example.locator.MultiTargetFinderState
 import com.example.locator.PhoneLocationPoint
 import com.example.locator.ProximityEngine
 import com.example.locator.ProximityZone
+import com.example.locator.TrackedComponent
 import com.example.ui.theme.PureWhite
 import kotlin.math.abs
 import kotlin.math.cos
@@ -96,11 +108,24 @@ private val PrecisionGreenBottom = Color(0xFF159C32)
 private val PrecisionHereTop = Color(0xFF34D859)
 private val PrecisionHereBottom = Color(0xFF1EB43E)
 
+private val LeftBudArrowColor = Color(0xFF7CE8FF)
+private val RightBudArrowColor = Color(0xFF38B6FF)
+private val CaseArrowColor = Color(0xFFFFB340)
+
+private data class RenderedArrowVector(
+    val component: TrackedComponent,
+    val angleDeg: Float,
+    val color: Color,
+    val badge: String,
+    val confidence: Float
+)
+
 /**
- * Apple Find My-style real-time Precision Finding screen.
- * Uses 60Hz Gyroscope + Rotation Vector fusion locked onto the world heading where the strongest
- * live Bluetooth earphone signal (GATT `readRemoteRssi()` / BLE scan) was detected — or live GPS
- * bearing when out of Bluetooth range. Continuously rotates in real time as you move and turn.
+ * Apple Find My-style real-time Multi-Target Precision Finding screen.
+ * Supports:
+ * - Multi-direction mode (`All` = Left Bud + Right Bud + Charging Case, `Buds` = Earbuds only ignoring Case)
+ * - Automatic arrow removal as soon as any piece is found right beside the phone (or tapped as Found)
+ * - Single-target manual focus (`L`, `R`, `Case`) with automatic Left/Right stereo Ring routing
  */
 @Composable
 fun NearbyFinderScreen(
@@ -108,6 +133,7 @@ fun NearbyFinderScreen(
     savedDevices: List<SavedDeviceEntity>,
     radarState: BleRadarState,
     compassState: CompassHeadingState,
+    multiTargetState: MultiTargetFinderState,
     livePhoneLocation: PhoneLocationPoint?,
     locationServiceEnabled: Boolean,
     activeLocateAudio: LocateAudioTarget,
@@ -116,6 +142,8 @@ fun NearbyFinderScreen(
     onStartRadar: () -> Unit,
     onStopRadar: () -> Unit,
     onResetSweep: () -> Unit,
+    onSelectTargetMode: (FinderTargetMode) -> Unit,
+    onToggleComponentFound: (TrackedComponent) -> Unit,
     onToggleLocateAudio: (LocateAudioTarget) -> Unit,
     onAlignmentHaptic: (Boolean) -> Unit,
     onBack: () -> Unit
@@ -146,8 +174,21 @@ fun NearbyFinderScreen(
         onDispose { onStopRadar() }
     }
 
+    val selectedMode = multiTargetState.selectedMode
+    val isMultiMode = selectedMode == FinderTargetMode.ALL || selectedMode == FinderTargetMode.BUDS_ONLY
+    val activeComponents = multiTargetState.activeComponentsForMode()
+    val detectedActiveComponents = activeComponents.filter { it.isDetected }
+    val visibleArrows = multiTargetState.visibleArrowTargets()
+
+    // Primary focal component for HUD distance/direction/background color:
+    // Nearest unfound arrow target, or fallback to nearest detected selected component.
+    val primaryComponent: ComponentTrackSnapshot? =
+        visibleArrows.minByOrNull { it.distanceMeters ?: 999f }
+            ?: detectedActiveComponents.minByOrNull { it.distanceMeters ?: 999f }
+
     val activeReading = radarState.activeReading
-    val hasLiveBtSignal = activeReading != null && activeReading.zone != ProximityZone.SIGNAL_LOST
+    val hasLiveBtSignal = primaryComponent != null ||
+        (selectedMode != FinderTargetMode.CHARGING_CASE && activeReading != null && activeReading.zone != ProximityZone.SIGNAL_LOST)
 
     val matchingSaved = remember(savedDevices, session.address, session.deviceName) {
         savedDevices.firstOrNull {
@@ -166,51 +207,83 @@ fun NearbyFinderScreen(
     val usingBluetoothMode = hasLiveBtSignal
     val usingGpsMode = !hasLiveBtSignal && gpsTarget != null
 
-    // NEVER anchor onto default 0° North before compassState.headingReady is true!
-    // Once CompassEngine receives real orientation + Bluetooth signal, strongestSignalHeading locks
-    // immediately and dynamically updates via walking RSSI gradient & local body-shadowing sweep.
-    val targetHeadingDegrees: Float? = when {
-        usingBluetoothMode && compassState.headingReady -> compassState.strongestSignalHeading
+    // Smoothly track independent unwrapped real-time gyro angles for L, R, Case, and GPS fallback
+    val smoothLeftAngle = rememberSmoothRelativeAngle(
+        targetBearing = multiTargetState.leftBud.bearingDegrees,
+        azimuthDegrees = compassState.azimuthDegrees,
+        active = multiTargetState.leftBud.shouldShowArrow && compassState.sensorsAvailable && compassState.headingReady
+    )
+    val smoothRightAngle = rememberSmoothRelativeAngle(
+        targetBearing = multiTargetState.rightBud.bearingDegrees,
+        azimuthDegrees = compassState.azimuthDegrees,
+        active = multiTargetState.rightBud.shouldShowArrow && compassState.sensorsAvailable && compassState.headingReady
+    )
+    val smoothCaseAngle = rememberSmoothRelativeAngle(
+        targetBearing = multiTargetState.chargingCase.bearingDegrees,
+        azimuthDegrees = compassState.azimuthDegrees,
+        active = multiTargetState.chargingCase.shouldShowArrow && compassState.sensorsAvailable && compassState.headingReady
+    )
+
+    val fallbackTargetHeading: Float? = when {
+        usingBluetoothMode && primaryComponent?.bearingDegrees != null && compassState.headingReady -> primaryComponent.bearingDegrees
+        usingBluetoothMode && selectedMode != FinderTargetMode.CHARGING_CASE && compassState.headingReady -> compassState.strongestSignalHeading
         usingGpsMode && compassState.headingReady -> gpsTarget?.bearingDegrees
         else -> null
     }
+    val hasPrimaryDirection = fallbackTargetHeading != null && compassState.sensorsAvailable && compassState.headingReady
+    val smoothPrimaryAngle = rememberSmoothRelativeAngle(
+        targetBearing = fallbackTargetHeading,
+        azimuthDegrees = compassState.azimuthDegrees,
+        active = hasPrimaryDirection
+    )
 
-    val hasArrowDirection = targetHeadingDegrees != null && compassState.sensorsAvailable && compassState.headingReady
+    // Build live visible arrow vectors (arrows automatically vanish once a component isFoundNearby or manuallyMarkedFound!)
+    val renderedVectors: List<RenderedArrowVector> = if (usingBluetoothMode && compassState.sensorsAvailable && compassState.headingReady) {
+        visibleArrows.map { snap ->
+            when (snap.component) {
+                TrackedComponent.LEFT_BUD -> RenderedArrowVector(
+                    component = TrackedComponent.LEFT_BUD,
+                    angleDeg = smoothLeftAngle,
+                    color = LeftBudArrowColor,
+                    badge = "L",
+                    confidence = snap.confidencePercent / 100f
+                )
+                TrackedComponent.RIGHT_BUD -> RenderedArrowVector(
+                    component = TrackedComponent.RIGHT_BUD,
+                    angleDeg = smoothRightAngle,
+                    color = RightBudArrowColor,
+                    badge = "R",
+                    confidence = snap.confidencePercent / 100f
+                )
+                TrackedComponent.CHARGING_CASE -> RenderedArrowVector(
+                    component = TrackedComponent.CHARGING_CASE,
+                    angleDeg = smoothCaseAngle,
+                    color = CaseArrowColor,
+                    badge = "C",
+                    confidence = snap.confidencePercent / 100f
+                )
+            }
+        }
+    } else {
+        emptyList()
+    }
 
-    val rawRelativeAngle = if (targetHeadingDegrees != null) {
-        ((targetHeadingDegrees - compassState.azimuthDegrees + 540f) % 360f) - 180f
+    val rawPrimaryRelativeAngle = if (fallbackTargetHeading != null) {
+        ((fallbackTargetHeading - compassState.azimuthDegrees + 540f) % 360f) - 180f
     } else {
         0f
     }
 
-    // Continuous unwrapped shortest-arc angle with 1.8° visual deadband so tiny sensor noise never shivers the arrow
-    var unwrappedAngle by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(rawRelativeAngle, hasArrowDirection) {
-        if (hasArrowDirection) {
-            val currentMod = ((unwrappedAngle % 360f) + 540f) % 360f - 180f
-            val delta = ((rawRelativeAngle - currentMod + 540f) % 360f) - 180f
-            if (abs(delta) >= 1.8f) {
-                unwrappedAngle += delta
-            }
-        }
-    }
-
-    // Critically damped spring (dampingRatio = 1.0f -> ZERO overshoot/jitter, liquid-smooth CoreMotion feel)
-    val smoothArrowAngle by animateFloatAsState(
-        targetValue = unwrappedAngle,
-        animationSpec = spring(dampingRatio = 1.0f, stiffness = 240f),
-        label = "precisionArrowAngle"
-    )
-
     val rawDistanceMeters: Float? = when {
-        usingBluetoothMode -> compassState.estimatedTargetDistanceMeters ?: activeReading?.estimatedDistanceMeters
+        primaryComponent?.distanceMeters != null -> primaryComponent.distanceMeters
+        usingBluetoothMode && selectedMode != FinderTargetMode.CHARGING_CASE ->
+            compassState.estimatedTargetDistanceMeters ?: activeReading?.estimatedDistanceMeters
         usingGpsMode -> gpsTarget?.distanceMeters
         else -> null
     }
 
-    // Smooth displayed distance with gentle deadband so "0.8 m" doesn't flicker 0.8 <-> 0.9 five times/sec
     var distanceMeters by remember { mutableStateOf<Float?>(null) }
-    LaunchedEffect(rawDistanceMeters) {
+    LaunchedEffect(rawDistanceMeters, selectedMode) {
         if (rawDistanceMeters == null) {
             distanceMeters = null
         } else {
@@ -223,57 +296,45 @@ fun NearbyFinderScreen(
         }
     }
 
-    // Convert arrow into the glowing "here" dot ONLY when the phone is right beside / touching the earbuds.
-    // Threshold is calibrated per RF source (Connected GATT transmits ~7 dB stronger than BLE Adv).
-    var isRightHere by remember { mutableStateOf(false) }
-    var veryCloseConsecutiveCount by remember { mutableStateOf(0) }
-    val currentFilteredRssi = activeReading?.filteredRssi
-    val isGattSource = activeReading?.sourceLabel == BleRadar.SOURCE_GATT
-    val enterHereDbm = if (isGattSource) -39f else -46f
-    val exitHereDbm = enterHereDbm - 4f
-    LaunchedEffect(currentFilteredRssi, usingBluetoothMode, activeReading?.lastSeenMs, isGattSource) {
-        if (!usingBluetoothMode || currentFilteredRssi == null) {
-            veryCloseConsecutiveCount = 0
-            isRightHere = false
-        } else if (currentFilteredRssi >= enterHereDbm) {
-            veryCloseConsecutiveCount++
-            if (veryCloseConsecutiveCount >= 2) {
-                isRightHere = true
-            }
-        } else if (currentFilteredRssi < exitHereDbm) {
-            veryCloseConsecutiveCount = 0
-            isRightHere = false
+    val isRightHere = multiTargetState.allSelectedFound
+
+    // Fire crisp arrival haptic whenever ANY individual piece newly transitions to Found nearby!
+    var prevFoundMask by remember { mutableStateOf(0) }
+    val currentFoundMask = (if (multiTargetState.leftBud.isFoundNearby) 1 else 0) or
+        (if (multiTargetState.rightBud.isFoundNearby) 2 else 0) or
+        (if (multiTargetState.chargingCase.isFoundNearby) 4 else 0)
+    LaunchedEffect(currentFoundMask) {
+        if ((currentFoundMask and prevFoundMask.inv()) != 0) {
+            onAlignmentHaptic(true)
         }
+        prevFoundMask = currentFoundMask
     }
 
-    // Alignment hysteresis (enter <= 18°, exit > 24°) prevents green <-> dark background flicker at the boundary
+    // Alignment hysteresis (enter <= 18°, exit > 24°) on the primary target arrow
     var isAligned by remember { mutableStateOf(false) }
-    LaunchedEffect(rawRelativeAngle, hasArrowDirection) {
-        if (!hasArrowDirection) {
+    LaunchedEffect(rawPrimaryRelativeAngle, hasPrimaryDirection, isRightHere) {
+        if (!hasPrimaryDirection || isRightHere) {
             isAligned = false
         } else {
-            val absAng = abs(rawRelativeAngle)
+            val absAng = abs(rawPrimaryRelativeAngle)
             if (!isAligned && absAng <= 18f) isAligned = true
             else if (isAligned && absAng > 24f) isAligned = false
         }
     }
-    val isGettingClose = (usingBluetoothMode && (activeReading?.filteredRssi ?: -100f) >= -72f) ||
-        (usingGpsMode && (gpsTarget?.distanceMeters ?: 999f) <= 15f)
 
-    // Crisp Apple-style tactile haptics on directional alignment and arrival
     var wasAligned by remember { mutableStateOf(false) }
-    var wasHere by remember { mutableStateOf(false) }
-    LaunchedEffect(isAligned, isRightHere) {
-        if (isRightHere && !wasHere) {
-            onAlignmentHaptic(true)
-        } else if (isAligned && !wasAligned && hasArrowDirection) {
+    LaunchedEffect(isAligned, hasPrimaryDirection) {
+        if (isAligned && !wasAligned && hasPrimaryDirection) {
             onAlignmentHaptic(false)
         }
         wasAligned = isAligned
-        wasHere = isRightHere
     }
 
-    // Full-screen smooth Apple Precision Green shift when pointing directly at the earphones
+    val displayRssi = primaryComponent?.rssiDbm
+        ?: if (selectedMode != FinderTargetMode.CHARGING_CASE) activeReading?.filteredRssi else null
+    val isGettingClose = (usingBluetoothMode && (displayRssi ?: -100f) >= -72f) ||
+        (usingGpsMode && (gpsTarget?.distanceMeters ?: 999f) <= 15f)
+
     val targetTopBg = when {
         isRightHere -> PrecisionHereTop
         isAligned && (usingBluetoothMode || usingGpsMode) -> PrecisionGreenTop
@@ -290,7 +351,7 @@ fun NearbyFinderScreen(
     val animatedTopBg by animateColorAsState(targetTopBg, tween(450), label = "bgTop")
     val animatedBottomBg by animateColorAsState(targetBottomBg, tween(450), label = "bgBottom")
 
-    val signalStrength = ProximityEngine.normalizedSignalMeter(activeReading?.filteredRssi)
+    val signalStrength = ProximityEngine.normalizedSignalMeter(displayRssi)
     val animatedStrength by animateFloatAsState(
         targetValue = if (usingGpsMode) {
             (1f - ((gpsTarget?.distanceMeters ?: 50f) / 60f)).coerceIn(0.18f, 0.95f)
@@ -303,20 +364,39 @@ fun NearbyFinderScreen(
 
     val formattedDistance = distanceMeters?.let { ProximityEngine.formatDistance(it, useFeet) }
     val directionLabel = when {
-        isRightHere -> "here"
-        hasArrowDirection -> ProximityEngine.directionalPhrase(rawRelativeAngle, if (isRightHere) 0.3f else 2.0f)
+        isRightHere -> if (isMultiMode) "all here" else "here"
+        hasPrimaryDirection -> {
+            val phrase = ProximityEngine.directionalPhrase(rawPrimaryRelativeAngle, 2.0f)
+            if (isMultiMode && visibleArrows.size > 1 && primaryComponent != null) {
+                "${primaryComponent.component.shortBadge}: $phrase"
+            } else {
+                phrase
+            }
+        }
+        selectedMode == FinderTargetMode.CHARGING_CASE && !multiTargetState.chargingCase.isDetected -> "open case lid briefly"
         !locationServiceEnabled && !usingBluetoothMode -> "turn on GPS or move closer"
         else -> "searching for signal…"
     }
 
     val isSoundPlaying = activeLocateAudio != LocateAudioTarget.NONE
+    val ringTargetForMode = when (selectedMode) {
+        FinderTargetMode.LEFT_BUD -> LocateAudioTarget.LEFT
+        FinderTargetMode.RIGHT_BUD -> LocateAudioTarget.RIGHT
+        else -> LocateAudioTarget.BOTH
+    }
+    val ringLabel = when {
+        isSoundPlaying -> "Playing Chirp…"
+        selectedMode == FinderTargetMode.LEFT_BUD -> "Ring Left Bud"
+        selectedMode == FinderTargetMode.RIGHT_BUD -> "Ring Right Bud"
+        else -> "Tap to Ring"
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(animatedTopBg, animatedBottomBg)))
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 24.dp, vertical = 14.dp)
+            .padding(horizontal = 22.dp, vertical = 12.dp)
             .testTag("nearby_finder_screen")
     ) {
         Column(
@@ -331,13 +411,14 @@ fun NearbyFinderScreen(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                     Text(
-                        text = "FINDING",
+                        text = "FINDING · ${selectedMode.label.uppercase()}",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 1.6.sp
+                            letterSpacing = 1.4.sp
                         ),
-                        color = PureWhite.copy(alpha = 0.72f),
-                        maxLines = 1
+                        color = PureWhite.copy(alpha = 0.74f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
@@ -387,85 +468,167 @@ fun NearbyFinderScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // FULL-WIDTH STATUS PILL ROW (never squishes on any screen width!)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // 5-WAY TARGET SELECTOR BAR (All | Buds | L | R | Case)
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = Color.Black.copy(alpha = 0.30f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("precision_target_selector")
             ) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = Color.Black.copy(alpha = 0.24f)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    Text(
-                        text = when {
-                            usingBluetoothMode -> {
-                                val shortSrc = if (isGattSource) "Bluetooth" else "BLE Signal"
-                                "$shortSrc · ${activeReading!!.filteredRssi.toInt()} dBm"
-                            }
-                            usingGpsMode -> "Live GPS · ±${gpsTarget!!.phoneAccuracyMeters.toInt()}m"
-                            else -> "Scanning Bluetooth & GPS…"
-                        },
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                        color = PureWhite.copy(alpha = 0.92f),
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
-                }
-                if (usingBluetoothMode && compassState.lockConfidencePercent > 0) {
-                    val confColor = when {
-                        compassState.lockConfidencePercent >= 70 -> Color(0xFF39D98A)
-                        compassState.lockConfidencePercent >= 40 -> Color(0xFFFFAD55)
-                        else -> PureWhite.copy(alpha = 0.72f)
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color.Black.copy(alpha = 0.28f),
-                        modifier = Modifier.testTag("precision_confidence_badge")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    FinderTargetMode.entries.forEach { mode ->
+                        val isSelected = selectedMode == mode
+                        Surface(
+                            onClick = { onSelectTargetMode(mode) },
+                            shape = RoundedCornerShape(50),
+                            color = if (isSelected) PureWhite else Color.Transparent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("precision_mode_${mode.name.lowercase()}")
                         ) {
                             Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .background(confColor, CircleShape)
-                            )
-                            Text(
-                                text = "Lock ${compassState.lockConfidencePercent}%",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = PureWhite.copy(alpha = 0.94f),
-                                maxLines = 1,
-                                softWrap = false
-                            )
+                                modifier = Modifier.padding(vertical = 7.dp, horizontal = 2.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.shortLabel,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = if (isSelected) Color(0xFF0A140D) else PureWhite.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // CENTER HERO: RESPONSIVE APPLE PRECISION FINDING ARROW (never crushes header or footer!)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // COMPACT LIVE COMPONENT CHIPS (in Multi-Direction All / Buds mode) OR SINGLE STATUS PILLS
+            if (isMultiMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    activeComponents.forEach { comp ->
+                        val accent = when (comp.component) {
+                            TrackedComponent.LEFT_BUD -> LeftBudArrowColor
+                            TrackedComponent.RIGHT_BUD -> RightBudArrowColor
+                            TrackedComponent.CHARGING_CASE -> CaseArrowColor
+                        }
+                        MultiTargetMiniChip(
+                            snapshot = comp,
+                            accentColor = accent,
+                            useFeet = useFeet,
+                            onClick = { onToggleComponentFound(comp.component) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.Black.copy(alpha = 0.24f)
+                    ) {
+                        val singleSnap = activeComponents.firstOrNull()
+                        val srcText = when {
+                            singleSnap != null && singleSnap.isDetected -> {
+                                val shortSrc = when (singleSnap.sourceLabel) {
+                                    BleRadar.SOURCE_GATT -> "Bud Link"
+                                    BleRadar.SOURCE_CASE_BLE -> "Case BLE"
+                                    else -> "BLE Signal"
+                                }
+                                "$shortSrc · ${singleSnap.rssiDbm?.toInt()} dBm"
+                            }
+                            usingGpsMode -> "Live GPS · ±${gpsTarget!!.phoneAccuracyMeters.toInt()}m"
+                            selectedMode == FinderTargetMode.CHARGING_CASE -> "Waiting for Case BLE…"
+                            else -> "Scanning Bluetooth…"
+                        }
+                        Text(
+                            text = srcText,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = PureWhite.copy(alpha = 0.92f),
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                    val confPct = primaryComponent?.confidencePercent ?: compassState.lockConfidencePercent
+                    if (usingBluetoothMode && confPct > 0) {
+                        val confColor = when {
+                            confPct >= 70 -> Color(0xFF39D98A)
+                            confPct >= 40 -> Color(0xFFFFAD55)
+                            else -> PureWhite.copy(alpha = 0.72f)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color.Black.copy(alpha = 0.28f),
+                            modifier = Modifier.testTag("precision_confidence_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .background(confColor, CircleShape)
+                                )
+                                Text(
+                                    text = "Lock $confPct%",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = PureWhite.copy(alpha = 0.94f),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // CENTER HERO: MULTI-DIRECTION (UP TO 3 ARROWS) OR SINGLE APPLE PRECISION ARROW
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp)
+                    .padding(vertical = 6.dp)
                     .testTag("precision_arrow_canvas"),
                 contentAlignment = Alignment.Center
             ) {
                 ApplePrecisionArrowCanvas(
-                    hasArrow = hasArrowDirection,
+                    renderedVectors = renderedVectors,
+                    sharesSingleTwsRadio = multiTargetState.sharesSingleTwsRadio,
+                    hasFallbackArrow = hasPrimaryDirection && renderedVectors.isEmpty(),
+                    fallbackAngleDeg = smoothPrimaryAngle,
                     isHere = isRightHere,
                     isAligned = isAligned,
-                    arrowAngleDeg = smoothArrowAngle,
+                    isMultiMode = isMultiMode,
                     compassAzimuthDeg = compassState.azimuthDegrees,
                     signalStrength = animatedStrength,
-                    lockConfidence = if (usingGpsMode) 1f else (compassState.lockConfidencePercent / 100f).coerceIn(0f, 1f),
+                    lockConfidence = when {
+                        usingGpsMode -> 1f
+                        primaryComponent != null -> (primaryComponent.confidencePercent / 100f).coerceIn(0f, 1f)
+                        else -> (compassState.lockConfidencePercent / 100f).coerceIn(0f, 1f)
+                    },
                     modifier = Modifier
                         .fillMaxHeight(0.92f)
-                        .widthIn(max = 286.dp)
+                        .widthIn(max = 282.dp)
                         .aspectRatio(1f)
                 )
             }
@@ -476,13 +639,13 @@ fun NearbyFinderScreen(
                     color = Color.Black.copy(alpha = 0.35f),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 12.dp)
+                        .padding(bottom = 8.dp)
                         .clickable {
                             runCatching { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
                         }
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -508,24 +671,24 @@ fun NearbyFinderScreen(
                     ) {
                         Text(
                             text = formattedDistance.first,
-                            fontSize = 56.sp,
-                            lineHeight = 58.sp,
+                            fontSize = 52.sp,
+                            lineHeight = 54.sp,
                             fontWeight = FontWeight.Bold,
                             color = PureWhite,
                             modifier = Modifier.testTag("precision_distance_value")
                         )
                         Text(
                             text = formattedDistance.second,
-                            fontSize = 32.sp,
+                            fontSize = 30.sp,
                             fontWeight = FontWeight.Medium,
                             color = PureWhite.copy(alpha = 0.85f),
-                            modifier = Modifier.padding(bottom = 6.dp)
+                            modifier = Modifier.padding(bottom = 5.dp)
                         )
                     }
                 } else {
                     Text(
-                        text = if (isRightHere) "Nearby" else "Searching…",
-                        fontSize = 40.sp,
+                        text = if (isRightHere) "Found" else "Searching…",
+                        fontSize = 38.sp,
                         fontWeight = FontWeight.Bold,
                         color = PureWhite
                     )
@@ -533,42 +696,38 @@ fun NearbyFinderScreen(
 
                 Text(
                     text = directionLabel,
-                    fontSize = 28.sp,
-                    lineHeight = 32.sp,
+                    fontSize = 26.sp,
+                    lineHeight = 30.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = PureWhite.copy(alpha = 0.92f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.testTag("precision_direction_label")
                 )
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(5.dp))
 
                 Text(
                     text = buildString {
                         if (compassState.sensorsAvailable && compassState.headingReady) {
                             append(if (compassState.usingGyroscope) "Gyro " else "Compass ")
-                            append("${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection}")
+                            append("${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection} · ")
                         }
-                        if (usingBluetoothMode) {
-                            append(" · ${compassState.trackingHint}")
-                        } else if (usingGpsMode) {
-                            append(" · Guided by live phone GPS")
-                        } else {
-                            append(" · Turn slowly around to lock direction")
-                        }
+                        append(multiTargetState.statusNote)
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = PureWhite.copy(alpha = 0.74f),
+                    color = PureWhite.copy(alpha = 0.76f),
                     maxLines = 2
                 )
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // BOTTOM CIRCULAR ACTION BUTTONS (requiredSize guarantees perfect circles!)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 8.dp),
+                    .padding(bottom = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -592,15 +751,15 @@ fun NearbyFinderScreen(
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = if (isSoundPlaying) "Playing Chirp…" else "Tap to Ring",
+                        text = ringLabel,
                         style = MaterialTheme.typography.labelMedium,
-                        color = PureWhite.copy(alpha = 0.82f)
+                        color = PureWhite.copy(alpha = 0.85f)
                     )
                 }
 
                 Surface(
                     onClick = {
-                        val next = if (isSoundPlaying) LocateAudioTarget.NONE else LocateAudioTarget.BOTH
+                        val next = if (isSoundPlaying) LocateAudioTarget.NONE else ringTargetForMode
                         onToggleLocateAudio(next)
                     },
                     shape = CircleShape,
@@ -612,7 +771,7 @@ fun NearbyFinderScreen(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = if (isSoundPlaying) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
-                            contentDescription = if (isSoundPlaying) "Stop Sound" else "Play Locate Sound",
+                            contentDescription = if (isSoundPlaying) "Stop Sound" else ringLabel,
                             tint = if (isSoundPlaying) Color(0xFF159C32) else PureWhite,
                             modifier = Modifier.size(26.dp)
                         )
@@ -624,16 +783,117 @@ fun NearbyFinderScreen(
 }
 
 @Composable
+private fun MultiTargetMiniChip(
+    snapshot: ComponentTrackSnapshot,
+    accentColor: Color,
+    useFeet: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isFound = snapshot.isFoundNearby || snapshot.manuallyMarkedFound
+    val valueText = when {
+        isFound -> "Found"
+        snapshot.isDetected && snapshot.distanceMeters != null -> {
+            val d = ProximityEngine.formatDistance(snapshot.distanceMeters, useFeet)
+            "${d.first}${d.second}"
+        }
+        snapshot.isDetected -> "${snapshot.rssiDbm?.toInt()}dB"
+        else -> "—"
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = if (isFound) Color(0xFF195E2C).copy(alpha = 0.72f) else Color.Black.copy(alpha = 0.28f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                isFound -> Color(0xFF39D98A).copy(alpha = 0.85f)
+                snapshot.isDetected -> accentColor.copy(alpha = 0.65f)
+                else -> PureWhite.copy(alpha = 0.14f)
+            }
+        ),
+        modifier = modifier.testTag("precision_chip_${snapshot.component.name.lowercase()}")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (isFound) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "Found",
+                    tint = Color(0xFF6EF5A8),
+                    modifier = Modifier.size(12.dp)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(
+                            if (snapshot.isDetected) accentColor else PureWhite.copy(alpha = 0.35f),
+                            CircleShape
+                        )
+                )
+            }
+            Spacer(modifier = Modifier.size(5.dp))
+            Text(
+                text = "${snapshot.component.shortBadge} · $valueText",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = if (isFound) Color(0xFFD6FFE6) else PureWhite.copy(alpha = if (snapshot.isDetected) 0.95f else 0.55f),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun rememberSmoothRelativeAngle(
+    targetBearing: Float?,
+    azimuthDegrees: Float,
+    active: Boolean
+): Float {
+    val rawRelative = if (targetBearing != null) {
+        ((targetBearing - azimuthDegrees + 540f) % 360f) - 180f
+    } else {
+        0f
+    }
+    var unwrapped by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(rawRelative, active) {
+        if (active) {
+            val currentMod = ((unwrapped % 360f) + 540f) % 360f - 180f
+            val delta = ((rawRelative - currentMod + 540f) % 360f) - 180f
+            if (abs(delta) >= 1.8f) {
+                unwrapped += delta
+            }
+        }
+    }
+    val smooth by animateFloatAsState(
+        targetValue = unwrapped,
+        animationSpec = spring(dampingRatio = 1.0f, stiffness = 240f),
+        label = "smoothTargetAngle"
+    )
+    return smooth
+}
+
+@Composable
 private fun ApplePrecisionArrowCanvas(
-    hasArrow: Boolean,
+    renderedVectors: List<RenderedArrowVector>,
+    sharesSingleTwsRadio: Boolean,
+    hasFallbackArrow: Boolean,
+    fallbackAngleDeg: Float,
     isHere: Boolean,
     isAligned: Boolean,
-    arrowAngleDeg: Float,
+    isMultiMode: Boolean,
     compassAzimuthDeg: Float,
     signalStrength: Float,
     lockConfidence: Float,
     modifier: Modifier = Modifier
 ) {
+    val textMeasurer = rememberTextMeasurer()
     val infinite = rememberInfiniteTransition(label = "precisionPulse")
     val pulse by infinite.animateFloat(
         initialValue = 0f,
@@ -661,7 +921,7 @@ private fun ApplePrecisionArrowCanvas(
 
     Canvas(modifier = modifier) {
         val center = Offset(size.width / 2f, size.height / 2f)
-        val outerR = size.minDimension * 0.45f
+        val outerR = size.minDimension * 0.44f
 
         // Subtle concentric precision rings
         drawCircle(
@@ -670,7 +930,6 @@ private fun ApplePrecisionArrowCanvas(
             center = center,
             style = Stroke(width = 1.5.dp.toPx())
         )
-        // Subtle 2D spatial lock confidence progress arc along the outer perimeter
         if (smoothConfidence > 0.05f && !isHere) {
             drawArc(
                 color = PureWhite.copy(alpha = if (isAligned) 0.48f else 0.24f),
@@ -678,7 +937,7 @@ private fun ApplePrecisionArrowCanvas(
                 sweepAngle = 360f * smoothConfidence,
                 useCenter = false,
                 topLeft = Offset(center.x - outerR, center.y - outerR),
-                size = androidx.compose.ui.geometry.Size(outerR * 2f, outerR * 2f),
+                size = Size(outerR * 2f, outerR * 2f),
                 style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
             )
         }
@@ -696,7 +955,7 @@ private fun ApplePrecisionArrowCanvas(
             val screenDeg = worldAngleDeg - compassAzimuthDeg - 90f
             val rad = Math.toRadians(screenDeg.toDouble())
             val isCardinal = i % 9 == 0
-            val innerTickR = outerR - (if (isCardinal) 9.dp.toPx() else 4.5.dp.toPx())
+            val innerTickR = outerR - (if (isCardinal) 8.5.dp.toPx() else 4.dp.toPx())
             val start = Offset(
                 center.x + (innerTickR * cos(rad)).toFloat(),
                 center.y + (innerTickR * sin(rad)).toFloat()
@@ -723,6 +982,7 @@ private fun ApplePrecisionArrowCanvas(
             style = Stroke(width = 2.dp.toPx())
         )
 
+        // Arrived: Glowing "here" dot
         if (isHere) {
             drawCircle(
                 brush = Brush.radialGradient(
@@ -746,7 +1006,8 @@ private fun ApplePrecisionArrowCanvas(
             return@Canvas
         }
 
-        if (!hasArrow) {
+        // No locked direction yet: Breathing search dot
+        if (renderedVectors.isEmpty() && !hasFallbackArrow) {
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(PureWhite.copy(alpha = 0.32f), Color.Transparent),
@@ -765,88 +1026,247 @@ private fun ApplePrecisionArrowCanvas(
         }
 
         // Top 12 o'clock alignment notch
-        val topNotch = Offset(center.x, center.y - outerR)
         drawCircle(
             color = PureWhite.copy(alpha = if (isAligned) 0.95f else 0.30f),
-            radius = if (isAligned) 7.dp.toPx() else 4.dp.toPx(),
-            center = topNotch
+            radius = if (isAligned) 6.5.dp.toPx() else 3.8.dp.toPx(),
+            center = Offset(center.x, center.y - outerR)
         )
 
-        // Orbital directional dot riding smoothly along the perimeter ring
-        val orbitRad = Math.toRadians((arrowAngleDeg - 90f).toDouble())
-        val orbitPos = Offset(
-            center.x + (outerR * cos(orbitRad)).toFloat(),
-            center.y + (outerR * sin(orbitRad)).toFloat()
+        // Check whether Left and Right share 1 TWS radio at identical bearings
+        val leftVec = renderedVectors.firstOrNull { it.component == TrackedComponent.LEFT_BUD }
+        val rightVec = renderedVectors.firstOrNull { it.component == TrackedComponent.RIGHT_BUD }
+        val caseVec = renderedVectors.firstOrNull { it.component == TrackedComponent.CHARGING_CASE }
+        val budsMerged = sharesSingleTwsRadio && leftVec != null && rightVec != null &&
+            abs((((leftVec.angleDeg - rightVec.angleDeg) + 540f) % 360f) - 180f) < 10f
+
+        // Decide whether we are drawing 1 heroic full-size Apple arrow or multiple distinct arrows
+        val distinctArrowCount = when {
+            renderedVectors.isEmpty() -> 1
+            budsMerged -> 1 + (if (caseVec != null) 1 else 0)
+            else -> renderedVectors.size
+        }
+
+        if (distinctArrowCount == 1) {
+            val singleVec = renderedVectors.firstOrNull()
+            val angle = singleVec?.angleDeg ?: fallbackAngleDeg
+            val arrowColor = when {
+                singleVec == null -> PureWhite
+                singleVec.component == TrackedComponent.CHARGING_CASE && !isMultiMode -> PureWhite
+                isMultiMode && !budsMerged -> singleVec.color
+                else -> PureWhite
+            }
+
+            if (budsMerged) {
+                drawOrbitalBadge(center, outerR, angle - 11f, LeftBudArrowColor, "L", textMeasurer)
+                drawOrbitalBadge(center, outerR, angle + 11f, RightBudArrowColor, "R", textMeasurer)
+            } else if (singleVec != null) {
+                drawOrbitalBadge(
+                    center = center,
+                    outerR = outerR,
+                    angleDeg = angle,
+                    badgeColor = if (isMultiMode) singleVec.color else PureWhite,
+                    label = if (isMultiMode) singleVec.badge else "",
+                    textMeasurer = textMeasurer,
+                    alignedGlow = isAligned
+                )
+            } else {
+                drawOrbitalBadge(center, outerR, angle, PureWhite, "", textMeasurer, alignedGlow = isAligned)
+            }
+
+            drawHeroAppleArrow(
+                center = center,
+                outerR = outerR,
+                angleDeg = angle,
+                color = arrowColor,
+                signalStrength = signalStrength,
+                isAligned = isAligned
+            )
+            return@Canvas
+        }
+
+        // MULTI-DIRECTION RADAR: Draw 2 or 3 distinct color-coded directional arrows simultaneously!
+        // Subtle center hub anchor
+        drawCircle(
+            color = PureWhite.copy(alpha = 0.22f),
+            radius = 12.dp.toPx(),
+            center = center
         )
+
+        if (budsMerged && leftVec != null) {
+            // Draw combined L+R Bud arrow + separate Case arrow
+            drawMultiVectorArrow(center, outerR, leftVec.angleDeg, PureWhite, isPrimary = true)
+            drawOrbitalBadge(center, outerR, leftVec.angleDeg - 11f, LeftBudArrowColor, "L", textMeasurer)
+            drawOrbitalBadge(center, outerR, leftVec.angleDeg + 11f, RightBudArrowColor, "R", textMeasurer)
+            if (caseVec != null) {
+                drawMultiVectorArrow(center, outerR, caseVec.angleDeg, caseVec.color, isPrimary = false)
+                drawOrbitalBadge(center, outerR, caseVec.angleDeg, caseVec.color, "C", textMeasurer)
+            }
+        } else {
+            // Draw each independent component vector (Case first so L/R crisp arrows layer cleanly)
+            val ordered = listOfNotNull(caseVec, rightVec, leftVec)
+            ordered.forEachIndexed { idx, vec ->
+                drawMultiVectorArrow(
+                    center = center,
+                    outerR = outerR,
+                    angleDeg = vec.angleDeg,
+                    color = vec.color,
+                    isPrimary = idx == ordered.lastIndex
+                )
+                drawOrbitalBadge(
+                    center = center,
+                    outerR = outerR,
+                    angleDeg = vec.angleDeg,
+                    badgeColor = vec.color,
+                    label = vec.badge,
+                    textMeasurer = textMeasurer
+                )
+            }
+        }
+
         drawCircle(
             color = PureWhite,
-            radius = 8.dp.toPx(),
-            center = orbitPos
+            radius = 5.5.dp.toPx(),
+            center = center
         )
+    }
+}
+
+private fun DrawScope.drawHeroAppleArrow(
+    center: Offset,
+    outerR: Float,
+    angleDeg: Float,
+    color: Color,
+    signalStrength: Float,
+    isAligned: Boolean
+) {
+    val arrowScale = 0.94f + (signalStrength * 0.14f)
+    val arrowHeight = outerR * 1.14f * arrowScale
+    val halfH = arrowHeight * 0.5f
+    val headWidth = arrowHeight * 0.56f
+    val shaftHalfW = arrowHeight * 0.135f
+    val headBaseY = center.y - halfH + arrowHeight * 0.44f
+    val shaftBottomY = center.y + halfH
+    val tipY = center.y - halfH
+
+    rotate(degrees = angleDeg, pivot = center) {
         if (isAligned) {
             drawCircle(
-                color = PureWhite.copy(alpha = 0.35f),
-                radius = 16.dp.toPx(),
-                center = orbitPos
+                brush = Brush.radialGradient(
+                    colors = listOf(color.copy(alpha = 0.25f), Color.Transparent),
+                    center = center,
+                    radius = outerR * 0.78f
+                ),
+                radius = outerR * 0.78f,
+                center = center
             )
         }
 
-        // Exact Apple Find My bold pure-white Precision Arrow
-        val arrowScale = 0.94f + (signalStrength * 0.14f)
-        val arrowHeight = outerR * 1.14f * arrowScale
-        val halfH = arrowHeight * 0.5f
-        val headWidth = arrowHeight * 0.56f
-        val shaftHalfW = arrowHeight * 0.135f
-        val headBaseY = center.y - halfH + arrowHeight * 0.44f
-        val shaftBottomY = center.y + halfH
-        val tipY = center.y - halfH
-
-        rotate(degrees = arrowAngleDeg, pivot = center) {
-            if (isAligned) {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(PureWhite.copy(alpha = 0.25f), Color.Transparent),
-                        center = center,
-                        radius = outerR * 0.78f
-                    ),
-                    radius = outerR * 0.78f,
-                    center = center
-                )
-            }
-
-            val arrowPath = Path().apply {
-                moveTo(center.x, tipY)
-                lineTo(center.x + headWidth * 0.5f, headBaseY)
-                lineTo(center.x + shaftHalfW, headBaseY)
-                lineTo(center.x + shaftHalfW, shaftBottomY)
-                lineTo(center.x - shaftHalfW, shaftBottomY)
-                lineTo(center.x - shaftHalfW, headBaseY)
-                lineTo(center.x - headWidth * 0.5f, headBaseY)
-                close()
-            }
-
-            drawPath(
-                path = arrowPath,
-                color = Color.Black.copy(alpha = 0.12f),
-                style = Stroke(
-                    width = 16.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-            )
-            drawPath(
-                path = arrowPath,
-                color = PureWhite,
-                style = Stroke(
-                    width = 12.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-            )
-            drawPath(
-                path = arrowPath,
-                color = PureWhite
-            )
+        val arrowPath = Path().apply {
+            moveTo(center.x, tipY)
+            lineTo(center.x + headWidth * 0.5f, headBaseY)
+            lineTo(center.x + shaftHalfW, headBaseY)
+            lineTo(center.x + shaftHalfW, shaftBottomY)
+            lineTo(center.x - shaftHalfW, shaftBottomY)
+            lineTo(center.x - shaftHalfW, headBaseY)
+            lineTo(center.x - headWidth * 0.5f, headBaseY)
+            close()
         }
+
+        drawPath(
+            path = arrowPath,
+            color = Color.Black.copy(alpha = 0.14f),
+            style = Stroke(width = 16.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        drawPath(
+            path = arrowPath,
+            color = color,
+            style = Stroke(width = 12.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        drawPath(path = arrowPath, color = color)
+    }
+}
+
+private fun DrawScope.drawMultiVectorArrow(
+    center: Offset,
+    outerR: Float,
+    angleDeg: Float,
+    color: Color,
+    isPrimary: Boolean
+) {
+    val tipDist = outerR * (if (isPrimary) 0.78f else 0.70f)
+    val headLen = outerR * 0.25f
+    val headHalfW = outerR * 0.14f
+    val shaftHalfW = outerR * 0.045f
+    val startY = center.y - outerR * 0.06f
+    val tipY = center.y - tipDist
+    val headBaseY = tipY + headLen
+
+    rotate(degrees = angleDeg, pivot = center) {
+        val path = Path().apply {
+            moveTo(center.x, tipY)
+            lineTo(center.x + headHalfW, headBaseY)
+            lineTo(center.x + shaftHalfW, headBaseY)
+            lineTo(center.x + shaftHalfW, startY)
+            lineTo(center.x - shaftHalfW, startY)
+            lineTo(center.x - shaftHalfW, headBaseY)
+            lineTo(center.x - headHalfW, headBaseY)
+            close()
+        }
+
+        drawPath(
+            path = path,
+            color = Color.Black.copy(alpha = 0.22f),
+            style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+        drawPath(path = path, color = color)
+    }
+}
+
+private fun DrawScope.drawOrbitalBadge(
+    center: Offset,
+    outerR: Float,
+    angleDeg: Float,
+    badgeColor: Color,
+    label: String,
+    textMeasurer: TextMeasurer,
+    alignedGlow: Boolean = false
+) {
+    val rad = Math.toRadians((angleDeg - 90f).toDouble())
+    val pos = Offset(
+        center.x + (outerR * cos(rad)).toFloat(),
+        center.y + (outerR * sin(rad)).toFloat()
+    )
+    if (alignedGlow) {
+        drawCircle(
+            color = badgeColor.copy(alpha = 0.35f),
+            radius = 16.dp.toPx(),
+            center = pos
+        )
+    }
+    val radius = if (label.isNotEmpty()) 12.dp.toPx() else 8.dp.toPx()
+    drawCircle(color = Color.Black.copy(alpha = 0.35f), radius = radius + 1.5.dp.toPx(), center = pos)
+    drawCircle(color = badgeColor, radius = radius, center = pos)
+
+    if (label.isNotEmpty()) {
+        val measured = textMeasurer.measure(
+            text = label,
+            style = TextStyle(
+                color = Color(0xFF07110B),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+        )
+        drawText(
+            textLayoutResult = measured,
+            topLeft = Offset(
+                pos.x - measured.size.width / 2f,
+                pos.y - measured.size.height / 2f
+            )
+        )
     }
 }

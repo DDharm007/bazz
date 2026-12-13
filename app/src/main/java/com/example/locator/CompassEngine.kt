@@ -418,6 +418,7 @@ class CompassEngine(context: Context) : SensorEventListener {
     private var consecutiveBounces: Int = 0
 
     private val tracker = DirectionalSignalTracker()
+    private val multiTargetTracker = MultiTargetTracker()
 
     private val _state = MutableStateFlow(
         CompassHeadingState(
@@ -430,6 +431,9 @@ class CompassEngine(context: Context) : SensorEventListener {
         )
     )
     val state: StateFlow<CompassHeadingState> = _state.asStateFlow()
+
+    private val _multiTargetState = MutableStateFlow(MultiTargetFinderState())
+    val multiTargetState: StateFlow<MultiTargetFinderState> = _multiTargetState.asStateFlow()
 
     fun start() {
         val sm = sensorManager ?: return
@@ -490,8 +494,39 @@ class CompassEngine(context: Context) : SensorEventListener {
         )
     }
 
+    fun setTargetMode(mode: FinderTargetMode) {
+        _multiTargetState.value = multiTargetTracker.setMode(mode)
+    }
+
+    fun toggleFoundComponent(component: TrackedComponent) {
+        _multiTargetState.value = multiTargetTracker.toggleManualFound(component)
+    }
+
+    fun recordComponentRssi(
+        component: TrackedComponent,
+        filteredRssi: Float,
+        sourceKey: String,
+        radioLinkType: RadioLinkType,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        _multiTargetState.value = multiTargetTracker.pushComponentRssi(
+            component = component,
+            filteredRssi = filteredRssi,
+            headingDeg = _state.value.azimuthDegrees,
+            headingReady = headingInitialized,
+            sourceKey = sourceKey,
+            radioLinkType = radioLinkType,
+            nowMs = nowMs
+        )
+    }
+
+    fun markComponentNotDetected(component: TrackedComponent, nowMs: Long = System.currentTimeMillis()) {
+        _multiTargetState.value = multiTargetTracker.markComponentNotDetected(component, nowMs)
+    }
+
     fun resetBestHeading() {
         tracker.reset()
+        _multiTargetState.value = multiTargetTracker.resetAll()
         consecutiveBounces = 0
         lastBounceTimeMs = 0L
         _state.value = _state.value.copy(
@@ -528,6 +563,11 @@ class CompassEngine(context: Context) : SensorEventListener {
                         consecutiveBounces++
                         if (consecutiveBounces >= 2) {
                             tracker.recordVerifiedStep(
+                                headingDeg = fusedAzimuthDeg,
+                                headingReady = true,
+                                nowMs = now
+                            )
+                            multiTargetTracker.recordVerifiedStep(
                                 headingDeg = fusedAzimuthDeg,
                                 headingReady = true,
                                 nowMs = now

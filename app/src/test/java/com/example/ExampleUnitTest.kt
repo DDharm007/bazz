@@ -7,12 +7,17 @@ import com.example.deviceengine.OnePlusNordDeviceFilter
 import com.example.integrations.oneplus.OnePlusAdapter
 import com.example.integrations.oneplus.OnePlusProtocol
 import com.example.integrations.oppo.OppoAdapter
+import com.example.locator.BleRadar
 import com.example.locator.CompassEngine
 import com.example.locator.DirectionalSignalTracker
+import com.example.locator.FinderTargetMode
+import com.example.locator.MultiTargetTracker
 import com.example.locator.ProximityEngine
 import com.example.locator.ProximityZone
+import com.example.locator.RadioLinkType
 import com.example.locator.RssiFilter
 import com.example.locator.SignalTrend
+import com.example.locator.TrackedComponent
 import com.example.visualization.AnimationEngine
 import com.example.visualization.DeviceVisualState
 import org.junit.Assert.assertEquals
@@ -320,5 +325,47 @@ class ExampleUnitTest {
         assertTrue("Expected anti-jitter step <= 6°, got $maxStepJitter°", maxStepJitter <= 6f)
         val finalErr = kotlin.math.abs(CompassEngine.shortestSignedDelta(90f, prev))
         assertTrue("Expected final locked bearing within 15° of 90°, got $prev (err=$finalErr°)", finalErr <= 15f)
+    }
+
+    @Test
+    fun `MultiTargetTracker shows 3 independent arrows, auto-hides found pieces, and Buds Only ignores Case`() {
+        val multi = MultiTargetTracker()
+        val t0 = 10_000L
+
+        // Feed distinct directions for Left Bud (45°), Right Bud (135°), and Charging Case (270°)
+        multi.pushComponentRssi(TrackedComponent.LEFT_BUD, -58f, 45f, true, BleRadar.SOURCE_GATT, RadioLinkType.DEDICATED_RADIO, t0)
+        multi.pushComponentRssi(TrackedComponent.RIGHT_BUD, -62f, 135f, true, BleRadar.SOURCE_BLE_ADV, RadioLinkType.DEDICATED_RADIO, t0)
+        val allThree = multi.pushComponentRssi(TrackedComponent.CHARGING_CASE, -64f, 270f, true, BleRadar.SOURCE_CASE_BLE, RadioLinkType.DEDICATED_RADIO, t0)
+
+        assertEquals(3, allThree.visibleArrowTargets().size)
+        assertFalse(allThree.allSelectedFound)
+
+        // Switching to BUDS_ONLY must strictly exclude the Charging Case even while Case is broadcasting
+        val budsOnly = multi.setMode(FinderTargetMode.BUDS_ONLY)
+        assertEquals(2, budsOnly.visibleArrowTargets().size)
+        assertTrue(budsOnly.visibleArrowTargets().none { it.component == TrackedComponent.CHARGING_CASE })
+
+        // Switch back to ALL and bring Charging Case right next to phone (2 consecutive samples >= -46 dBm BLE)
+        multi.setMode(FinderTargetMode.ALL)
+        multi.pushComponentRssi(TrackedComponent.CHARGING_CASE, -43f, 270f, true, BleRadar.SOURCE_CASE_BLE, RadioLinkType.DEDICATED_RADIO, t0 + 300L)
+        val afterCaseFound = multi.pushComponentRssi(TrackedComponent.CHARGING_CASE, -42f, 270f, true, BleRadar.SOURCE_CASE_BLE, RadioLinkType.DEDICATED_RADIO, t0 + 600L)
+
+        // Charging Case arrow must automatically disappear once found near phone!
+        assertTrue(afterCaseFound.chargingCase.isFoundNearby)
+        assertFalse(afterCaseFound.chargingCase.shouldShowArrow)
+        assertEquals(2, afterCaseFound.visibleArrowTargets().size)
+        assertFalse(afterCaseFound.allSelectedFound)
+
+        // Manually mark Left Bud and Right Bud found -> allSelectedFound becomes true and 0 arrows remain
+        multi.toggleManualFound(TrackedComponent.LEFT_BUD)
+        val allFound = multi.toggleManualFound(TrackedComponent.RIGHT_BUD)
+        assertEquals(0, allFound.visibleArrowTargets().size)
+        assertTrue(allFound.allSelectedFound)
+
+        // Tapping Left Bud again restores its arrow
+        val restored = multi.toggleManualFound(TrackedComponent.LEFT_BUD)
+        assertEquals(1, restored.visibleArrowTargets().size)
+        assertEquals(TrackedComponent.LEFT_BUD, restored.visibleArrowTargets().first().component)
+        assertFalse(restored.allSelectedFound)
     }
 }

@@ -103,6 +103,7 @@ fun BazzAppShell(
     val discovery by viewModel.discoveryState.collectAsStateWithLifecycle()
     val radar by viewModel.radarState.collectAsStateWithLifecycle()
     val compass by viewModel.compassState.collectAsStateWithLifecycle()
+    val multiTarget by viewModel.multiTargetState.collectAsStateWithLifecycle()
     val livePhoneLocation by viewModel.livePhoneLocation.collectAsStateWithLifecycle()
     val locationServiceEnabled by viewModel.locationServiceEnabled.collectAsStateWithLifecycle()
     val headTracking by viewModel.headTrackingState.collectAsStateWithLifecycle()
@@ -305,6 +306,7 @@ fun BazzAppShell(
                                 savedDevices = savedDevices,
                                 radarState = radar,
                                 compassState = compass,
+                                multiTargetState = multiTarget,
                                 livePhoneLocation = livePhoneLocation,
                                 locationServiceEnabled = locationServiceEnabled,
                                 activeLocateAudio = locateAudio,
@@ -314,6 +316,8 @@ fun BazzAppShell(
                                 onStopRadar = { viewModel.stopRadar("locate") },
                                 onCaptureLocationNow = { viewModel.capturePhoneLocationNow() },
                                 onSelectBeacon = { viewModel.trackRadarBeacon(it) },
+                                onSelectTargetMode = { viewModel.selectFinderTargetMode(it) },
+                                onToggleComponentFound = { viewModel.toggleComponentFound(it) },
                                 onOpenNearbyFinder = { navController.navigate(BazzRoutes.NEARBY_FINDER) },
                                 onOpenLastKnownLocation = { navController.navigate(BazzRoutes.LOCATION_HISTORY) },
                                 onToggleLocateAudio = { viewModel.toggleLocateSound(it) }
@@ -394,6 +398,7 @@ fun BazzAppShell(
                                 savedDevices = savedDevices,
                                 radarState = radar,
                                 compassState = compass,
+                                multiTargetState = multiTarget,
                                 livePhoneLocation = livePhoneLocation,
                                 locationServiceEnabled = locationServiceEnabled,
                                 activeLocateAudio = locateAudio,
@@ -402,6 +407,8 @@ fun BazzAppShell(
                                 onStartRadar = { viewModel.startRadar("precision_finder") },
                                 onStopRadar = { viewModel.stopRadar("precision_finder") },
                                 onResetSweep = { viewModel.resetPrecisionCompass() },
+                                onSelectTargetMode = { viewModel.selectFinderTargetMode(it) },
+                                onToggleComponentFound = { viewModel.toggleComponentFound(it) },
                                 onToggleLocateAudio = { viewModel.toggleLocateSound(it) },
                                 onAlignmentHaptic = { strong -> viewModel.triggerAlignmentHaptic(strong) },
                                 onBack = { navController.popBackStack() }

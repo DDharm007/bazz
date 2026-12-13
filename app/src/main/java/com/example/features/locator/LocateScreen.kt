@@ -12,6 +12,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -67,12 +69,17 @@ import com.example.core.database.SavedDeviceEntity
 import com.example.core.permissions.PermissionManager
 import com.example.core.permissions.PermissionSnapshot
 import com.example.deviceengine.ActiveDeviceSession
+import androidx.compose.ui.text.style.TextOverflow
 import com.example.locator.BleRadarState
 import com.example.locator.CompassHeadingState
+import com.example.locator.ComponentTrackSnapshot
+import com.example.locator.FinderTargetMode
 import com.example.locator.LastKnownLocationProvider
+import com.example.locator.MultiTargetFinderState
 import com.example.locator.PhoneLocationPoint
 import com.example.locator.ProximityEngine
 import com.example.locator.ProximityZone
+import com.example.locator.TrackedComponent
 import com.example.ui.components.BazzCard
 import com.example.ui.components.BazzSectionHeader
 import com.example.ui.components.StatusPill
@@ -96,6 +103,7 @@ fun LocateScreen(
     savedDevices: List<SavedDeviceEntity>,
     radarState: BleRadarState,
     compassState: CompassHeadingState,
+    multiTargetState: MultiTargetFinderState,
     livePhoneLocation: PhoneLocationPoint?,
     locationServiceEnabled: Boolean,
     activeLocateAudio: LocateAudioTarget,
@@ -105,6 +113,8 @@ fun LocateScreen(
     onStopRadar: () -> Unit,
     onCaptureLocationNow: () -> Unit,
     onSelectBeacon: (String) -> Unit,
+    onSelectTargetMode: (FinderTargetMode) -> Unit,
+    onToggleComponentFound: (TrackedComponent) -> Unit,
     onOpenNearbyFinder: () -> Unit,
     onOpenLastKnownLocation: () -> Unit,
     onToggleLocateAudio: (LocateAudioTarget) -> Unit,
@@ -247,13 +257,13 @@ fun LocateScreen(
                         text = when {
                             hasLiveSignal -> {
                                 val dist = ProximityEngine.formatDistance(active!!.estimatedDistanceMeters)
-                                "~${dist.first} ${dist.second} · ${active.filteredRssi.toInt()} dBm · Tap for full-screen arrow"
+                                "${multiTargetState.selectedMode.label} · ~${dist.first} ${dist.second} · ${active.filteredRssi.toInt()} dBm"
                             }
                             gpsTarget != null -> {
                                 val dist = ProximityEngine.formatDistance(gpsTarget.distanceMeters)
                                 "${dist.first} ${dist.second} to saved spot · Tap for live GPS arrow"
                             }
-                            else -> "Full-screen directional arrow with live Bluetooth, compass & GPS"
+                            else -> "Multi-direction 3-arrow radar for Left Bud, Right Bud & Case"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (hasLiveSignal) PureWhite.copy(alpha = 0.85f) else MutedGray
@@ -265,6 +275,118 @@ fun LocateScreen(
                     contentDescription = "Open Precision Finder",
                     tint = if (hasLiveSignal) AppleGreen else PureWhite,
                     modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+
+        // SELECT WHAT TO FIND: ALL (3) / BUDS ONLY / LEFT / RIGHT / CASE
+        BazzCard(containerColor = DarkCardSurface) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Select What to Find",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = PureWhite
+                    )
+                    Text(
+                        text = multiTargetState.statusNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedGray,
+                        maxLines = 2
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 5-way compact target filter selector (All | Buds | L | R | Case)
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = DarkElevatedSurface,
+                border = BorderStroke(1.dp, DarkHairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FinderTargetMode.entries.forEach { mode ->
+                        val selected = multiTargetState.selectedMode == mode
+                        Surface(
+                            onClick = { onSelectTargetMode(mode) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) PureWhite else Color.Transparent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("locate_mode_${mode.name.lowercase()}")
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 9.dp, horizontal = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.shortLabel,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = if (selected) OledBlack else PureWhite.copy(alpha = 0.82f),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Clip
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Live 3-piece status tiles (Left Bud, Right Bud, Charging Case)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LocateComponentStatusTile(
+                    snapshot = multiTargetState.leftBud,
+                    accentColor = Color(0xFF7CE8FF),
+                    highlighted = multiTargetState.selectedMode in listOf(
+                        FinderTargetMode.ALL,
+                        FinderTargetMode.BUDS_ONLY,
+                        FinderTargetMode.LEFT_BUD
+                    ),
+                    onClick = { onSelectTargetMode(FinderTargetMode.LEFT_BUD) },
+                    onToggleFound = { onToggleComponentFound(TrackedComponent.LEFT_BUD) },
+                    modifier = Modifier.weight(1f)
+                )
+                LocateComponentStatusTile(
+                    snapshot = multiTargetState.rightBud,
+                    accentColor = Color(0xFF38B6FF),
+                    highlighted = multiTargetState.selectedMode in listOf(
+                        FinderTargetMode.ALL,
+                        FinderTargetMode.BUDS_ONLY,
+                        FinderTargetMode.RIGHT_BUD
+                    ),
+                    onClick = { onSelectTargetMode(FinderTargetMode.RIGHT_BUD) },
+                    onToggleFound = { onToggleComponentFound(TrackedComponent.RIGHT_BUD) },
+                    modifier = Modifier.weight(1f)
+                )
+                LocateComponentStatusTile(
+                    snapshot = multiTargetState.chargingCase,
+                    accentColor = Color(0xFFFFB340),
+                    highlighted = multiTargetState.selectedMode in listOf(
+                        FinderTargetMode.ALL,
+                        FinderTargetMode.CHARGING_CASE
+                    ),
+                    onClick = { onSelectTargetMode(FinderTargetMode.CHARGING_CASE) },
+                    onToggleFound = { onToggleComponentFound(TrackedComponent.CHARGING_CASE) },
+                    modifier = Modifier.weight(1f)
                 )
             }
         }
@@ -542,6 +664,90 @@ fun LocateScreen(
         }
 
         Spacer(modifier = Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun LocateComponentStatusTile(
+    snapshot: ComponentTrackSnapshot,
+    accentColor: Color,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+    onToggleFound: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isFound = snapshot.isFoundNearby || snapshot.manuallyMarkedFound
+    val statusLine = when {
+        isFound -> "Found ✓"
+        snapshot.isDetected && snapshot.distanceMeters != null -> {
+            val d = ProximityEngine.formatDistance(snapshot.distanceMeters)
+            "${d.first} ${d.second}"
+        }
+        snapshot.isDetected -> "${snapshot.rssiDbm?.toInt()} dBm"
+        snapshot.component == TrackedComponent.CHARGING_CASE -> "Open lid"
+        else -> "Waiting"
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = if (highlighted) DarkElevatedSurface else DarkElevatedSurface.copy(alpha = 0.45f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                isFound -> AppleGreen.copy(alpha = 0.7f)
+                highlighted && snapshot.isDetected -> accentColor.copy(alpha = 0.6f)
+                else -> DarkHairline
+            }
+        ),
+        modifier = modifier.testTag("locate_tile_${snapshot.component.name.lowercase()}")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(
+                            if (isFound) AppleGreen else if (snapshot.isDetected) accentColor else MutedGray.copy(alpha = 0.5f),
+                            CircleShape
+                        )
+                )
+                Text(
+                    text = snapshot.component.displayName,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (highlighted) PureWhite else MutedGray,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = statusLine,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = when {
+                    isFound -> AppleGreen
+                    snapshot.isDetected -> accentColor
+                    else -> MutedGray
+                },
+                maxLines = 1,
+                softWrap = false
+            )
+            if (snapshot.isDetected || isFound) {
+                Text(
+                    text = if (isFound) "Track again" else "Mark found",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PureWhite.copy(alpha = 0.62f),
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.clickable(onClick = onToggleFound)
+                )
+            }
+        }
     }
 }
 
