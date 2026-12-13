@@ -128,7 +128,7 @@ class DeviceManager(
                 ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED -> {
                     val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
                     val device = extractBluetoothDevice(intent)
-                    if (state == BluetoothProfile.STATE_CONNECTED && device != null) {
+                    if (state == BluetoothProfile.STATE_CONNECTED && device != null && isAllowedTargetDevice(device)) {
                         attachLiveDevice(device, profileHint = profileLabelForAction(intent.action))
                     } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
                         // Re-check all profiles in case A2DP stayed connected while HFP dropped, or vice versa
@@ -137,7 +137,7 @@ class DeviceManager(
                 }
                 BluetoothDevice.ACTION_ACL_CONNECTED -> {
                     val device = extractBluetoothDevice(intent)
-                    if (device != null && isLikelyAudioOrSupported(device)) {
+                    if (device != null && isAllowedTargetDevice(device)) {
                         attachLiveDevice(device, profileHint = "Bluetooth Audio")
                     } else {
                         refreshConnectedAudioDevices()
@@ -152,6 +152,7 @@ class DeviceManager(
                 }
                 ACTION_BATTERY_LEVEL_CHANGED -> {
                     val device = extractBluetoothDevice(intent) ?: return
+                    if (!isAllowedTargetDevice(device)) return
                     val level = intent.getIntExtra(EXTRA_BATTERY_LEVEL, -1)
                     if (level in 0..100) {
                         applyLiveOsBatteryUpdate(device, level)
@@ -291,6 +292,7 @@ class DeviceManager(
         val connectedMap = linkedMapOf<String, Pair<BluetoothDevice, MutableSet<String>>>()
 
         fun record(dev: BluetoothDevice, profile: String) {
+            if (!isAllowedTargetDevice(dev)) return
             val key = dev.address.uppercase()
             val entry = connectedMap.getOrPut(key) { dev to linkedSetOf() }
             entry.second.add(profile)
@@ -419,7 +421,8 @@ class DeviceManager(
         val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull() ?: return
         val resolvedName = displayName?.takeIf { it.isNotBlank() }
             ?: runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: "Bluetooth Audio"
+            ?: ""
+        if (!OnePlusNordDeviceFilter.isOnePlusNordEarbuds(resolvedName)) return
         val model = detectModel(resolvedName, address)
         val manufacturer = resolveManufacturer(resolvedName, model)
 
@@ -735,6 +738,8 @@ class DeviceManager(
         manufacturerData: Map<Int, ByteArray>
     ) {
         val current = _session.value
+        val matchesActiveAddress = current.address?.equals(address, ignoreCase = true) == true
+        if (!matchesActiveAddress && !OnePlusNordDeviceFilter.isOnePlusNordEarbuds(name)) return
         val model = detectModel(name ?: current.deviceName, address)
         val adapter = adapterFor(model) ?: onePlusAdapter
         val parsed = adapter.parseAdvertisementBattery(fe2cData, manufacturerData) ?: return
@@ -973,13 +978,14 @@ class DeviceManager(
     }
 
     @SuppressLint("MissingPermission")
-    private fun isLikelyAudioOrSupported(device: BluetoothDevice): Boolean {
+    private fun isAllowedTargetDevice(device: BluetoothDevice): Boolean {
         val name = runCatching { device.name }.getOrNull()
-        if (detectModel(name, device.address) != SupportedDeviceModel.GENERIC_WIRELESS) return true
-        if (DeviceDiscovery.isLikelyAudioBluetoothDevice(device)) return true
-        val low = name?.lowercase().orEmpty()
-        return listOf("buds", "pods", "enco", "ear", "head", "audio", "beat", "airdopes", "rockerz", "tws", "anc", "pro", "neckband", "speaker")
-            .any { low.contains(it) }
+        return OnePlusNordDeviceFilter.isOnePlusNordEarbuds(name)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isLikelyAudioOrSupported(device: BluetoothDevice): Boolean {
+        return isAllowedTargetDevice(device)
     }
 
     private fun profileLabelForAction(action: String?): String = when (action) {

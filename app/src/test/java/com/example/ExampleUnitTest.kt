@@ -3,6 +3,7 @@ package com.example
 import com.example.audio.BuiltInEqPresets
 import com.example.deviceengine.AncIntensity
 import com.example.deviceengine.AncMode
+import com.example.deviceengine.OnePlusNordDeviceFilter
 import com.example.integrations.oneplus.OnePlusAdapter
 import com.example.integrations.oneplus.OnePlusProtocol
 import com.example.integrations.oppo.OppoAdapter
@@ -267,5 +268,26 @@ class ExampleUnitTest {
         val afterSwitch = tracker.pushSample(-50f, headingDeg = 0f, headingReady = true, sourceKey = "BLE Advertisement", nowMs = 1_500L)
         assertNotNull(afterSwitch.peakHeading)
         assertEquals(0f, afterSwitch.peakHeading!!, 15f)
+    }
+
+    @Test
+    fun `OnePlusNordDeviceFilter allows only OnePlus Nord earbuds and blocks all appliances and other devices`() {
+        assertTrue(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("OnePlus Nord Buds 3r"))
+        assertTrue(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("OnePlus Nord Buds 3"))
+        assertTrue(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("OnePlus Nord"))
+        assertTrue(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("Nord Buds 2r"))
+
+        // Reject TVs, watches, speakers, laptops, cars, appliances, and other earphones
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("Samsung 55 TV"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("OnePlus TV U1S"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("OnePlus Watch 2"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("LG Smart Fridge"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("JBL Flip Speaker"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("Mi Smart Band 8"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("AirPods Pro"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("Hyundai Car Audio"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds("MacBook Pro"))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds(null))
+        assertFalse(OnePlusNordDeviceFilter.isOnePlusNordEarbuds(""))
     }
 }

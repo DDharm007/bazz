@@ -26,7 +26,7 @@ data class DiscoveryUiState(
     val hasPermissions: Boolean = false,
     val pairedDevices: List<DiscoveredDevice> = emptyList(),
     val nearbyDevices: List<DiscoveredDevice> = emptyList(),
-    val statusNote: String = "Tap Scan to discover nearby OnePlus, OPPO, and Bluetooth audio devices."
+    val statusNote: String = "Tap Scan to find your OnePlus Nord earbuds."
 )
 
 class DeviceDiscovery(
@@ -82,8 +82,9 @@ class DeviceDiscovery(
         }.getOrDefault(emptySet())
 
         val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
-        val mapped = bonded.map { dev ->
-            val name = runCatching { dev.name }.getOrNull().orEmpty().ifBlank { "Bluetooth Device" }
+        val mapped = bonded.mapNotNull { dev ->
+            val name = runCatching { dev.name }.getOrNull()?.trim().orEmpty()
+            if (!OnePlusNordDeviceFilter.isOnePlusNordEarbuds(name)) return@mapNotNull null
             val matched = classifyModel(name, dev.address)
             val addrUpper = dev.address.uppercase()
             val connected = addrUpper in externalConnectedAddresses ||
@@ -101,8 +102,6 @@ class DeviceDiscovery(
             )
         }.sortedWith(
             compareByDescending<DiscoveredDevice> { it.isConnected }
-                .thenByDescending { it.matchedModel != SupportedDeviceModel.GENERIC_WIRELESS }
-                .thenByDescending { isAudioDeviceName(it.name) }
                 .thenBy { it.name }
         )
 
@@ -111,10 +110,10 @@ class DeviceDiscovery(
             bluetoothEnabled = true,
             hasPermissions = true,
             pairedDevices = mapped,
-            statusNote = if (connectedCount > 0) {
-                "$connectedCount Bluetooth device${if (connectedCount == 1) "" else "s"} currently connected."
-            } else {
-                "Select a paired earphone below or tap Scan Nearby to discover BLE devices."
+            statusNote = when {
+                connectedCount > 0 -> "OnePlus Nord earbuds connected."
+                mapped.isNotEmpty() -> "Tap your paired OnePlus Nord earbuds below to connect."
+                else -> "Pair your OnePlus Nord earbuds in Android Bluetooth settings or tap Scan Nearby."
             }
         )
     }
@@ -196,12 +195,12 @@ class DeviceDiscovery(
     private fun recordScan(result: ScanResult) {
         val dev = result.device ?: return
         val name = runCatching { result.scanRecord?.deviceName ?: dev.name }.getOrNull()?.trim()
-        if (name.isNullOrBlank()) return
+        if (!OnePlusNordDeviceFilter.isOnePlusNordEarbuds(name)) return
         val matched = classifyModel(name, dev.address)
         val addrUpper = dev.address.uppercase()
         discoveredMap[dev.address] = DiscoveredDevice(
             address = dev.address,
-            name = name,
+            name = name!!,
             manufacturer = resolveManufacturerLabel(name, matched),
             matchedModel = matched,
             isPaired = runCatching { dev.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false),

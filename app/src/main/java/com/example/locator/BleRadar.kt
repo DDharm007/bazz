@@ -9,6 +9,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.ParcelUuid
 import com.example.core.permissions.PermissionManager
+import com.example.deviceengine.OnePlusNordDeviceFilter
 import com.example.integrations.oneplus.OnePlusProtocol
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -81,6 +82,7 @@ class BleRadar(
      * for the currently connected earphones using its own dedicated Kalman filter.
      */
     fun pushConnectedGattRssi(address: String, name: String, rssi: Int) {
+        if (!OnePlusNordDeviceFilter.isOnePlusNordEarbuds(name)) return
         val now = System.currentTimeMillis()
         val key = address.uppercase()
         val filter = gattFilters.getOrPut(key) { RssiFilter(processNoiseQ = 0.85f, measurementNoiseR = 5.5f) }
@@ -219,9 +221,16 @@ class BleRadar(
     private fun handleScanResult(result: ScanResult) {
         val address = result.device?.address ?: return
         val key = address.uppercase()
-        val name = runCatching { result.scanRecord?.deviceName ?: result.device?.name }.getOrNull()
-            ?.takeIf { it.isNotBlank() } ?: "BLE Device (${address.takeLast(5)})"
+        val rawName = runCatching { result.scanRecord?.deviceName ?: result.device?.name }.getOrNull()?.trim()
+        val current = _state.value
+        val matchesTrackedAddr = !current.trackedAddress.isNullOrBlank() &&
+            current.trackedAddress.equals(address, ignoreCase = true)
+        val matchesOnePlusNord = OnePlusNordDeviceFilter.isOnePlusNordEarbuds(rawName)
 
+        // Strictly ignore ALL other household Bluetooth appliances (TVs, speakers, watches, phones, etc.)!
+        if (!matchesOnePlusNord && !matchesTrackedAddr) return
+
+        val name = rawName?.takeIf { it.isNotBlank() } ?: current.trackedName ?: "OnePlus Nord Buds"
         val now = System.currentTimeMillis()
         val filter = bleFilters.getOrPut(key) { RssiFilter(processNoiseQ = 0.75f, measurementNoiseR = 6.2f) }
         val filtered = filter.pushSample(result.rssi, now)
@@ -257,7 +266,6 @@ class BleRadar(
             }
         }
 
-        val current = _state.value
         val active = resolveActiveReading(current.trackedAddress, current.trackedName)
         val sortedNearby = buildNearbyList(now)
 
@@ -265,20 +273,28 @@ class BleRadar(
             activeReading = active,
             nearbyBeacons = sortedNearby,
             statusMessage = active?.let { "${it.name} · ${it.filteredRssi.toInt()} dBm (${it.sourceLabel})" }
-                ?: "Scanning nearby Bluetooth signals…"
+                ?: "Waiting for OnePlus Nord earbuds signal…"
         )
     }
 
     private fun buildNearbyList(now: Long): List<RadarTargetReading> {
         val merged = linkedMapOf<String, RadarTargetReading>()
-        bleReadings.forEach { (k, v) -> if (now - v.lastSeenMs < 25_000L) merged[k] = v }
-        gattReadings.forEach { (k, v) -> if (now - v.lastSeenMs < 25_000L) merged[k] = v }
-        return merged.values.sortedByDescending { it.filteredRssi }.take(12)
+        bleReadings.forEach { (k, v) ->
+            if (now - v.lastSeenMs < 25_000L && OnePlusNordDeviceFilter.isOnePlusNordEarbuds(v.name)) {
+                merged[k] = v
+            }
+        }
+        gattReadings.forEach { (k, v) ->
+            if (now - v.lastSeenMs < 25_000L && OnePlusNordDeviceFilter.isOnePlusNordEarbuds(v.name)) {
+                merged[k] = v
+            }
+        }
+        return merged.values.sortedByDescending { it.filteredRssi }.take(5)
     }
 
     private fun resolveActiveReading(trackedAddress: String?, trackedName: String?): RadarTargetReading? {
         val now = System.currentTimeMillis()
-        // 1. ALWAYS prefer a fresh Connected GATT reading first! Never mix BLE Adv packets over active GATT.
+        // 1. ALWAYS prefer a fresh Connected GATT reading for OnePlus Nord first!
         if (!trackedAddress.isNullOrBlank()) {
             val gattExact = gattReadings[trackedAddress.uppercase()]
             if (gattExact != null && (now - gattExact.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS) {
@@ -287,40 +303,28 @@ class BleRadar(
         }
         val anyFreshGatt = gattReadings.values
             .filter { (now - it.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS }
-            .firstOrNull { r ->
-                trackedName.isNullOrBlank() ||
-                    r.name.equals(trackedName, ignoreCase = true) ||
-                    r.name.contains(trackedName, ignoreCase = true)
-            }
+            .firstOrNull { OnePlusNordDeviceFilter.isOnePlusNordEarbuds(it.name) }
         if (anyFreshGatt != null) return anyFreshGatt
 
-        // 2. Fallback to BLE Advertisements only when Connected GATT is unavailable/stale (> 3s)
+        // 2. Fallback to BLE Advertisements strictly for OnePlus Nord only (NEVER other appliances!)
         if (!trackedAddress.isNullOrBlank()) {
             val bleExact = bleReadings[trackedAddress.uppercase()]
             if (bleExact != null && (now - bleExact.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS) {
                 return bleExact
             }
         }
-        if (!trackedName.isNullOrBlank()) {
-            val targetLow = trackedName.trim().lowercase()
-            val nameMatch = bleReadings.values
-                .filter { (now - it.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS }
-                .filter { r ->
-                    val rLow = r.name.trim().lowercase()
-                    rLow == targetLow || rLow.contains(targetLow) || targetLow.contains(rLow)
-                }
-                .maxByOrNull { it.filteredRssi }
-            if (nameMatch != null) return nameMatch
-        }
+        val nordBleMatch = bleReadings.values
+            .filter { (now - it.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS }
+            .filter { OnePlusNordDeviceFilter.isOnePlusNordEarbuds(it.name) }
+            .maxByOrNull { it.filteredRssi }
+        if (nordBleMatch != null) return nordBleMatch
 
-        // 3. Preserve most recent tracked GATT/BLE reading even if aging out
+        // 3. Preserve most recent tracked OnePlus Nord reading even if aging out (never switch to another appliance)
         if (!trackedAddress.isNullOrBlank()) {
             gattReadings[trackedAddress.uppercase()]?.let { return it }
             bleReadings[trackedAddress.uppercase()]?.let { return it }
         }
-        return bleReadings.values
-            .filter { (now - it.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS }
-            .maxByOrNull { it.filteredRssi }
+        return null
     }
 
     fun checkSignalTimeout(nowMs: Long = System.currentTimeMillis()) {
