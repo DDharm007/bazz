@@ -13,7 +13,6 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
-import kotlin.math.log10
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -35,28 +34,28 @@ data class CompassHeadingState(
 )
 
 /**
- * 2D Spatial Bayesian Grid Trilateration + Pedestrian Dead Reckoning (PDR) solver.
+ * Drift-free Polar Cardioid + Walking-Gradient Bluetooth Directional Tracker.
  *
- * How it achieves dramatically higher accuracy on standard Android Bluetooth hardware:
- * 1) Tracks the user's real 2D walking path `(userX, userY)` in meters using stride detection
- *    fused with tilt-invariant 60Hz Gyroscope + RotationVector heading.
- * 2) Evaluates a deterministic 21x21 spatial grid (441 candidate 2D earbud positions around the user)
- *    against a sliding window of up to 32 `(userX, userY, heading, kalmanRssi)` observations.
- * 3) Jointly models BOTH log-distance path loss AND torso body-shadowing (`+3.0 dB` facing earbuds vs
- *    `-3.0 dB` back turned), analytically solving each candidate cell's optimal `txPower` via
- *    least-squares so it auto-calibrates for ANY earbud brand without manual calibration.
- * 4) Outputs the exact 2D posterior-weighted bearing from the user's live `(userX, userY)` to the
- *    estimated earbud location `(estBudX, estBudY)`, plus real geometric lock confidence (0..100%).
+ * Why this fixes the "pointing behind you right in front of the earbuds" bug:
+ * 1) ZERO dead-reckoning coordinate drift: never teleports a phantom `(userX, userY)` 10 meters past
+ *    the earbuds when the user simply moves or tilts their hand.
+ * 2) Source isolation: automatically resets if the RF source switches (e.g. BLE Adv <-> Connected GATT),
+ *    so 15 dB TX power differences between sources never invert the arrow.
+ * 3) Polar Cardioid Fourier fit across 18 angular sectors (20° each) with 14-second exponential decay:
+ *    uses BOTH the strong line-of-sight peak (facing earbuds) AND the 6–12 dB torso body-shadow trough
+ *    (back turned to earbuds), which add constructively to lock onto the true earbud direction.
+ * 4) Verified Walking Gradient: only accepts real rhythmic vertical walking steps (not hand waves).
+ *    - Walking while RSSI RISES (>= +1.8 dB) reinforces AHEAD (your walking heading).
+ *    - Walking while RSSI DROPS (<= -1.8 dB) immediately flips toward BEHIND YOU and decays stale
+ *      close-range readings so walking to a doorway points straight back to the earbuds.
  * 5) Strictly refuses to lock before `headingReady == true` (never defaults to 0° North!).
  */
 class DirectionalSignalTracker {
 
-    private data class SpatialObservation(
-        val x: Float,          // User East position (meters)
-        val y: Float,          // User North position (meters)
-        val headingRad: Float, // User facing heading (radians clockwise from North)
-        val rssi: Float,       // Kalman-filtered Bluetooth RSSI (dBm)
-        val timeMs: Long
+    private data class PolarBin(
+        var emaRssi: Float = Float.NaN,
+        var weight: Float = 0f,
+        var lastUpdatedMs: Long = 0L
     )
 
     data class TrackerSnapshot(
@@ -69,67 +68,84 @@ class DirectionalSignalTracker {
         val hint: String
     )
 
-    // User's live 2D dead-reckoned position (meters, East = +X, North = +Y)
-    var userX: Float = 0f
-        private set
-    var userY: Float = 0f
-        private set
+    private val numBins = 18 // 20° per bin
+    private val binSizeDeg = 360f / numBins
+    private val bins = Array(numBins) { PolarBin() }
+
+    private var activeSourceKey: String? = null
+    private var smoothedBearingDeg: Float? = null
+    private var lastConfidencePct: Int = 0
+    private var trackingHint: String = "Turn slowly to pinpoint direction"
+
+    // Rolling walk-segment gradient tracker (only armed by verified real walking steps!)
     var stepsDetected: Int = 0
         private set
+    private var walkStartRssi: Float? = null
+    private var walkStartHeadingDeg: Float? = null
+    private var walkStepsInSegment: Int = 0
+    private var lastSampleRssi: Float? = null
+    private var lastStepMs: Long = 0L
 
-    private val observations = ArrayDeque<SpatialObservation>()
-    private val maxObservations = 32
-    private var lastObsTimeMs = 0L
-    private var lastObsX = Float.NaN
-    private var lastObsY = Float.NaN
-    private var lastObsHeadingDeg = Float.NaN
-
-    // Smoothed posterior target position in 2D world coordinates
-    private var estBudX: Float? = null
-    private var estBudY: Float? = null
-    private var smoothedBearingDeg: Float? = null
-    private var bestObservedRssi: Float = -200f
-    private var lastConfidencePct: Int = 0
-    private var trackingHint: String = "Turn slowly or walk 2–3 steps to pinpoint"
+    // Recent baseline for detecting sharp local signal spikes when pointing straight at earbuds
+    private var rollingRssiMean: Float? = null
 
     fun reset() {
-        userX = 0f
-        userY = 0f
-        stepsDetected = 0
-        observations.clear()
-        lastObsTimeMs = 0L
-        lastObsX = Float.NaN
-        lastObsY = Float.NaN
-        lastObsHeadingDeg = Float.NaN
-        estBudX = null
-        estBudY = null
+        for (b in bins) {
+            b.emaRssi = Float.NaN
+            b.weight = 0f
+            b.lastUpdatedMs = 0L
+        }
+        activeSourceKey = null
         smoothedBearingDeg = null
-        bestObservedRssi = -200f
         lastConfidencePct = 0
-        trackingHint = "Turn slowly or walk 2–3 steps to pinpoint"
+        stepsDetected = 0
+        walkStartRssi = null
+        walkStartHeadingDeg = null
+        walkStepsInSegment = 0
+        lastSampleRssi = null
+        lastStepMs = 0L
+        rollingRssiMean = null
+        trackingHint = "Turn slowly to pinpoint direction"
     }
 
     /**
-     * Advances the user's 2D dead-reckoned walking position by one stride along [headingDeg].
-     * Automatically updates the live arrow bearing toward `(estBudX, estBudY)` as you walk!
+     * Records a VERIFIED physical walking step (rhythmic vertical heel-strike with low hand rotation).
+     * Never teleports a 2D coordinate — instead tracks the walking heading so the next RSSI delta
+     * confirms whether you are walking TOWARD (RSSI rising) or AWAY FROM (RSSI dropping) the earbuds.
      */
-    fun recordStep(headingDeg: Float, stepLengthMeters: Float = 0.68f, headingReady: Boolean = true) {
+    fun recordVerifiedStep(
+        headingDeg: Float,
+        headingReady: Boolean = true,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
         if (!headingReady) return
-        val rad = Math.toRadians(headingDeg.toDouble())
-        userX += (stepLengthMeters * sin(rad)).toFloat()
-        userY += (stepLengthMeters * cos(rad)).toFloat()
         stepsDetected++
-        // Update smoothed bearing immediately as user walks past or toward the estimated earbud spot
-        updateBearingFromCurrentEstimate()
+
+        val prevHeading = walkStartHeadingDeg
+        val turnedSharply = prevHeading != null && abs(CompassEngine.shortestSignedDelta(prevHeading, headingDeg)) > 55f
+        val walkTimedOut = lastStepMs != 0L && (nowMs - lastStepMs) > 3_500L
+
+        if (walkStartRssi == null || turnedSharply || walkTimedOut) {
+            walkStartRssi = lastSampleRssi
+            walkStartHeadingDeg = headingDeg
+            walkStepsInSegment = 1
+        } else {
+            // Smooth walking segment heading
+            val diff = CompassEngine.shortestSignedDelta(prevHeading!!, headingDeg)
+            walkStartHeadingDeg = (prevHeading + diff * 0.35f + 360f) % 360f
+            walkStepsInSegment++
+        }
+        lastStepMs = nowMs
     }
 
     /**
-     * Feeds a Kalman-filtered RSSI reading at the user's live position and real world heading.
+     * Feeds a Kalman-filtered RSSI reading at the user's real world heading.
      */
     fun pushSample(
         filteredRssi: Float,
         headingDeg: Float,
         headingReady: Boolean,
+        sourceKey: String = BleRadar.SOURCE_GATT,
         nowMs: Long = System.currentTimeMillis()
     ): TrackerSnapshot {
         if (!headingReady) {
@@ -144,264 +160,211 @@ class DirectionalSignalTracker {
             )
         }
 
-        if (filteredRssi > bestObservedRssi) {
-            bestObservedRssi = filteredRssi
+        // If Bluetooth source switched (e.g. BLE Adv <-> Connected GATT), reset bins immediately so a
+        // 15 dB TX power jump between sources NEVER creates a fake directional inversion!
+        if (activeSourceKey != null && activeSourceKey != sourceKey) {
+            reset()
+        }
+        activeSourceKey = sourceKey
+        lastSampleRssi = filteredRssi
+        rollingRssiMean = rollingRssiMean?.let { it * 0.85f + filteredRssi * 0.15f } ?: filteredRssi
+
+        if (walkStartRssi == null && walkStepsInSegment > 0) {
+            walkStartRssi = filteredRssi
         }
 
-        // Only record spatially/angularly distinct observations (or refresh every 900ms) so standing
-        // in one direction doesn't flood out observations from other positions/angles!
-        val movedDist = if (lastObsX.isNaN()) 99f else hypot(userX - lastObsX, userY - lastObsY)
-        val turnedDeg = if (lastObsHeadingDeg.isNaN()) 99f else abs(CompassEngine.shortestSignedDelta(lastObsHeadingDeg, headingDeg))
-        val elapsedMs = nowMs - lastObsTimeMs
+        // 1. Update polar bin at current heading (and soft Gaussian bleed to immediate neighbors for continuity)
+        val normDeg = ((headingDeg % 360f) + 360f) % 360f
+        val binIdx = (((normDeg / binSizeDeg).roundToInt()) % numBins + numBins) % numBins
+        updateBin(binIdx, filteredRssi, weightAdd = 1.0f, nowMs = nowMs)
+        updateBin((binIdx + 1) % numBins, filteredRssi, weightAdd = 0.28f, nowMs = nowMs)
+        updateBin((binIdx - 1 + numBins) % numBins, filteredRssi, weightAdd = 0.28f, nowMs = nowMs)
 
-        if (observations.isEmpty() || movedDist >= 0.45f || turnedDeg >= 20f || elapsedMs >= 950L) {
-            val rad = Math.toRadians(headingDeg.toDouble()).toFloat()
-            observations.addLast(SpatialObservation(userX, userY, rad, filteredRssi, nowMs))
-            while (observations.size > maxObservations) {
-                observations.removeFirst()
+        // 2. Check verified walking gradient (after 2+ real steps in one direction)
+        var walkGradientHeading: Float? = null
+        var walkGradientStrength = 0f
+        val startRssi = walkStartRssi
+        val walkDir = walkStartHeadingDeg
+        if (startRssi != null && walkDir != null && walkStepsInSegment >= 2 && (nowMs - lastStepMs) <= 3_500L) {
+            val deltaDb = filteredRssi - startRssi
+            if (deltaDb <= -2.0f) {
+                // Confirmed walking AWAY from earbuds (e.g. walking to doorway) -> earbuds are BEHIND walkDir!
+                val backDir = (walkDir + 180f) % 360f
+                walkGradientHeading = backDir
+                walkGradientStrength = ((-deltaDb - 1.2f) / 6f).coerceIn(0.35f, 1.0f)
+
+                // Decay stale old stronger bins from where we walked away, and seed the back direction
+                // at the new local baseline so turning at the doorway works cleanly!
+                decayAllBins(factor = 0.45f)
+                val backIdx = (((backDir / binSizeDeg).roundToInt()) % numBins + numBins) % numBins
+                updateBin(backIdx, filteredRssi + 3.5f, weightAdd = 1.6f, nowMs = nowMs)
+
+                // Re-anchor walking segment so continued walking keeps tracking smoothly
+                walkStartRssi = filteredRssi
+                walkStepsInSegment = 1
+            } else if (deltaDb >= 2.0f) {
+                // Confirmed walking TOWARD earbuds -> earbuds are AHEAD along walkDir!
+                walkGradientHeading = walkDir
+                walkGradientStrength = ((deltaDb - 1.2f) / 6f).coerceIn(0.35f, 1.0f)
+                decayAllBins(factor = 0.65f)
+                val fwdIdx = (((walkDir / binSizeDeg).roundToInt()) % numBins + numBins) % numBins
+                updateBin(fwdIdx, filteredRssi + 1.5f, weightAdd = 1.5f, nowMs = nowMs)
+
+                walkStartRssi = filteredRssi
+                walkStepsInSegment = 1
             }
-            lastObsTimeMs = nowMs
-            lastObsX = userX
-            lastObsY = userY
-            lastObsHeadingDeg = headingDeg
-        } else {
-            // Refine the latest observation's RSSI in place while stationary at the same heading
-            val latest = observations.removeLast()
-            observations.addLast(latest.copy(rssi = 0.45f * filteredRssi + 0.55f * latest.rssi, timeMs = nowMs))
         }
 
-        // Prune very old observations (> 75 seconds)
-        while (observations.size > 4 && (nowMs - observations.first().timeMs) > 75_000L) {
-            observations.removeFirst()
+        // 3. Solve Polar Cardioid Fourier fit over active recent bins (14-second half-life)
+        val decayTauMs = 16_000.0
+        var activeBinCount = 0
+        var weightedSumRssi = 0.0
+        var totalWeight = 0.0
+        var bestBinRssi = -200f
+        var bestBinDeg = normDeg
+        var minBinRssi = 200f
+
+        val effWeights = DoubleArray(numBins)
+        for (i in 0 until numBins) {
+            val b = bins[i]
+            if (b.emaRssi.isNaN() || b.weight <= 0.05f) continue
+            val ageMs = (nowMs - b.lastUpdatedMs).coerceAtLeast(0L)
+            if (ageMs > 45_000L) continue
+            val w = b.weight * exp(-ageMs / decayTauMs)
+            if (w < 0.08) continue
+            effWeights[i] = w
+            activeBinCount++
+            weightedSumRssi += w * b.emaRssi
+            totalWeight += w
+            if (b.emaRssi > bestBinRssi) {
+                bestBinRssi = b.emaRssi
+                bestBinDeg = i * binSizeDeg
+            }
+            if (b.emaRssi < minBinRssi) {
+                minBinRssi = b.emaRssi
+            }
         }
 
-        val result = solve2DSpatialGrid(headingDeg, filteredRssi)
-        return result
-    }
+        val coveragePct = ((activeBinCount.toFloat() / numBins) * 100f).roundToInt().coerceIn(6, 100)
+        val rssiSpread = if (activeBinCount >= 2) (bestBinRssi - minBinRssi).coerceAtLeast(0f) else 0f
+        val txCal = if (sourceKey == BleRadar.SOURCE_GATT) -52f else -59f
+        val estDist = ProximityEngine.estimateDistanceMeters(filteredRssi, txPowerAt1m = txCal)
 
-    /**
-     * Recomputes the exact bearing & distance from the user's current `(userX, userY)` to the
-     * latest estimated earbud coordinates without needing a new RSSI packet.
-     */
-    fun currentBearingSnapshot(): Pair<Float?, Float?> {
-        updateBearingFromCurrentEstimate()
-        val bx = estBudX ?: return null to null
-        val by = estBudY ?: return null to null
-        val dist = hypot(bx - userX, by - userY).coerceIn(0.2f, 20f)
-        return smoothedBearingDeg to dist
-    }
+        // Compute weighted 1st-harmonic Polar Cardioid vector:
+        // Positive residuals (stronger than mean, facing earbuds) push TOWARD theta_i.
+        // Negative residuals (weaker than mean, back turned to earbuds) push AWAY from theta_i -> TOWARD earbuds!
+        val meanRssi = if (totalWeight > 1e-6) (weightedSumRssi / totalWeight).toFloat() else filteredRssi
+        var vecSin = 0.0
+        var vecCos = 0.0
+        var totalAbsResidual = 0.0
 
-    private fun updateBearingFromCurrentEstimate() {
-        val bx = estBudX ?: return
-        val by = estBudY ?: return
-        val dx = bx - userX
-        val dy = by - userY
-        if (hypot(dx.toDouble(), dy.toDouble()) < 0.15) return
-        val bearing = ((Math.toDegrees(atan2(dx.toDouble(), dy.toDouble())).toFloat()) + 360f) % 360f
-        smoothedBearingDeg = smoothedBearingDeg?.let { prev ->
-            val diff = CompassEngine.shortestSignedDelta(prev, bearing)
-            (prev + diff * 0.42f + 360f) % 360f
-        } ?: bearing
-    }
-
-    private fun solve2DSpatialGrid(currentHeadingDeg: Float, currentRssi: Float): TrackerSnapshot {
-        val obsList = observations.toList()
-        val count = obsList.size
-
-        // Measure angular sweep diversity & spatial walk baseline
-        val distinctWedges = obsList.map {
-            val deg = ((Math.toDegrees(it.headingRad.toDouble()).toFloat()) + 360f) % 360f
-            (((deg / 30f).roundToInt()) % 12 + 12) % 12
-        }.distinct().size
-        val coveragePct = ((distinctWedges / 12f) * 100f).roundToInt().coerceIn(8, 100)
-
-        var minX = userX
-        var maxX = userX
-        var minY = userY
-        var maxY = userY
-        for (o in obsList) {
-            if (o.x < minX) minX = o.x
-            if (o.x > maxX) maxX = o.x
-            if (o.y < minY) minY = o.y
-            if (o.y > maxY) maxY = o.y
-        }
-        val spatialSpanMeters = hypot((maxX - minX).toDouble(), (maxY - minY).toDouble()).toFloat()
-
-        // Wait until we have at least 2 observations; on the very first observation, place initial
-        // candidate at estimated distance along current real heading (never 0° North!)
-        if (count < 2) {
-            val d0 = ProximityEngine.estimateDistanceMeters(currentRssi)
-            val rad = Math.toRadians(currentHeadingDeg.toDouble())
-            estBudX = userX + (d0 * sin(rad)).toFloat()
-            estBudY = userY + (d0 * cos(rad)).toFloat()
-            smoothedBearingDeg = currentHeadingDeg
-            lastConfidencePct = 18
-            trackingHint = "Walk 2–3 steps or turn slowly to lock direction"
-            return TrackerSnapshot(
-                peakHeading = smoothedBearingDeg,
-                peakRssi = currentRssi,
-                estimatedDistanceMeters = d0,
-                confidencePercent = lastConfidencePct,
-                stepsDetected = stepsDetected,
-                coveragePercent = coveragePct,
-                hint = trackingHint
-            )
+        for (i in 0 until numBins) {
+            val w = effWeights[i]
+            if (w <= 0.0) continue
+            val residual = (bins[i].emaRssi - meanRssi).toDouble()
+            val rad = Math.toRadians((i * binSizeDeg).toDouble())
+            vecSin += w * residual * sin(rad)
+            vecCos += w * residual * cos(rad)
+            totalAbsResidual += w * abs(residual)
         }
 
-        // Deterministic 25 x 25 2D spatial grid centered on the user's current position (±6.6m, 0.55m step)
-        val halfGrid = 12
-        val cellStep = 0.55f
-        val pathLossN = 2.4f
-        val bodyShadowDb = 3.2f
-        val priorTxDbm = -57.0f
-
-        val totalCells = (halfGrid * 2 + 1) * (halfGrid * 2 + 1)
-        val cellXs = FloatArray(totalCells)
-        val cellYs = FloatArray(totalCells)
-        val cellErrors = DoubleArray(totalCells)
-        var minError = Double.MAX_VALUE
-
-        val obsModels = FloatArray(count)
-        val obsWeights = DoubleArray(count) { j ->
-            0.55 + 0.45 * ((j + 1).toDouble() / count.toDouble())
+        // Add verified walking gradient vector if active
+        if (walkGradientHeading != null && walkGradientStrength > 0f) {
+            val rad = Math.toRadians(walkGradientHeading.toDouble())
+            val boost = (totalAbsResidual.coerceAtLeast(2.5)) * (1.25 * walkGradientStrength)
+            vecSin += boost * sin(rad)
+            vecCos += boost * cos(rad)
         }
-        val totalWeight = obsWeights.sum()
 
-        var idx = 0
-        for (gx in -halfGrid..halfGrid) {
-            val cx = userX + gx * cellStep
-            for (gy in -halfGrid..halfGrid) {
-                val cy = userY + gy * cellStep
-                cellXs[idx] = cx
-                cellYs[idx] = cy
+        val vecMag = hypot(vecSin, vecCos)
 
-                // Compute model predictions & exact weighted least-squares optimal TxPower for this cell
-                var weightedResidualSum = 0.0
-                for (j in 0 until count) {
-                    val o = obsList[j]
-                    val dx = cx - o.x
-                    val dy = cy - o.y
-                    val dist = hypot(dx.toDouble(), dy.toDouble()).coerceAtLeast(0.28)
-                    val bearingRad = atan2(dx.toDouble(), dy.toDouble())
-                    val facingCos = cos(bearingRad - o.headingRad.toDouble())
-                    val modelRel = (-10.0 * pathLossN * log10(dist) + bodyShadowDb * facingCos).toFloat()
-                    obsModels[j] = modelRel
-                    weightedResidualSum += obsWeights[j] * (o.rssi - modelRel)
+        val candidateHeading: Float = when {
+            walkGradientHeading != null && rssiSpread < 1.5f -> walkGradientHeading
+            vecMag > 0.35 && (rssiSpread >= 1.2f || walkGradientHeading != null) -> {
+                val cardioidDeg = ((Math.toDegrees(atan2(vecSin, vecCos)).toFloat()) + 360f) % 360f
+                // Blend cardioid direction slightly toward the strongest direct bin when spread is clear
+                if (rssiSpread >= 2.2f && walkGradientHeading == null) {
+                    val diff = CompassEngine.shortestSignedDelta(cardioidDeg, bestBinDeg)
+                    (cardioidDeg + diff * 0.25f + 360f) % 360f
+                } else {
+                    cardioidDeg
                 }
-
-                // Clamp per-cell estimated TxPower to physically realistic Bluetooth earbud output
-                val optimalTx = (weightedResidualSum / totalWeight).toFloat().coerceIn(-66f, -46f)
-
-                var weightedSqErr = 0.0
-                for (j in 0 until count) {
-                    val predRssi = optimalTx + obsModels[j]
-                    val err = obsList[j].rssi - predRssi
-                    weightedSqErr += obsWeights[j] * err * err
-                }
-
-                val mse = weightedSqErr / totalWeight
-                // Gentle Gaussian prior toward typical earbud TxPower (-57 dBm) prevents far-field tail drift
-                // while staying calibration-free across real earbud brands (-50 to -64 dBm)
-                val txDeviation = (optimalTx - priorTxDbm).toDouble()
-                val totalLoss = mse + 0.045 * txDeviation * txDeviation
-
-                cellErrors[idx] = totalLoss
-                if (totalLoss < minError) minError = totalLoss
-                idx++
             }
+            // If we haven't swept enough yet, anchor softly to the strongest observed heading (never 0° North!)
+            activeBinCount >= 1 -> bestBinDeg
+            else -> normDeg
         }
 
-        // Convert log-losses into normalized Bayesian posterior weights tuned to Kalman-filtered RSSI variance (~3.5 dB²)
-        val effectiveN = minOf(count, 10).toDouble()
-        val invTwoSigmaSq = effectiveN / (2.0 * 3.5)
-
-        var wTotal = 0.0
-        var sumX = 0.0
-        var sumY = 0.0
-        var bestCellIdx = 0
-        for (i in 0 until totalCells) {
-            if (cellErrors[i] == minError) bestCellIdx = i
-            val w = exp(-(cellErrors[i] - minError) * invTwoSigmaSq)
-            wTotal += w
-            sumX += w * cellXs[i]
-            sumY += w * cellYs[i]
+        // Smooth bearing cleanly; snap fast when a clear walking reversal or strong peak occurs
+        val alpha = when {
+            walkGradientHeading != null -> 0.85f
+            rssiSpread >= 3.5f -> 0.55f
+            else -> 0.38f
         }
-
-        val postX = if (wTotal > 1e-9) (sumX / wTotal).toFloat() else cellXs[bestCellIdx]
-        val postY = if (wTotal > 1e-9) (sumY / wTotal).toFloat() else cellYs[bestCellIdx]
-
-        // Balance Bayesian posterior centroid with MAP peak for crisp localization without far-field tail bias
-        val mapX = cellXs[bestCellIdx]
-        val mapY = cellYs[bestCellIdx]
-        val solvedX = 0.50f * postX + 0.50f * mapX
-        val solvedY = 0.50f * postY + 0.50f * mapY
-
-        // Lightly smooth the 2D posterior position (already noise-filtered by Kalman + Bayesian grid)
-        val posAlpha = if (count <= 3) 0.90f else 0.78f
-        estBudX = estBudX?.let { it * (1f - posAlpha) + solvedX * posAlpha } ?: solvedX
-        estBudY = estBudY?.let { it * (1f - posAlpha) + solvedY * posAlpha } ?: solvedY
-
-        // Compute angular concentration (directional resultant length R in [0, 1]) around user
-        var dirSin = 0.0
-        var dirCos = 0.0
-        for (i in 0 until totalCells) {
-            val w = exp(-(cellErrors[i] - minError) * invTwoSigmaSq)
-            val dx = cellXs[i] - userX
-            val dy = cellYs[i] - userY
-            val d = hypot(dx.toDouble(), dy.toDouble())
-            if (d > 0.2) {
-                dirSin += w * (dx / d)
-                dirCos += w * (dy / d)
-            }
-        }
-        val angularConcentration = if (wTotal > 1e-9) {
-            hypot(dirSin, dirCos) / wTotal
-        } else 0.0
-
-        // Combine geometric baseline (walked 2D L-shape span + angular sweep) with posterior concentration
-        val walkFactor = (spatialSpanMeters / 2.0f).coerceIn(0f, 1f)
-        val orthoSpanMeters = minOf(maxX - minX, maxY - minY)
-        val twoDBaselineBonus = (orthoSpanMeters / 1.2f).coerceIn(0f, 1f) * 0.28f
-        val turnFactor = (distinctWedges / 6f).coerceIn(0f, 1f)
-        val geometryBonus = (maxOf(walkFactor * 0.55f, turnFactor * 0.42f) + twoDBaselineBonus).coerceIn(0f, 1f)
-        val rawConfidence = (angularConcentration.toFloat() * 0.55f + geometryBonus * 0.45f) * 100f
-        lastConfidencePct = rawConfidence.roundToInt().coerceIn(15, 98)
-
-        // Compute final bearing & blended distance (2D grid distance + direct Kalman RSSI distance)
-        val dxFinal = estBudX!! - userX
-        val dyFinal = estBudY!! - userY
-        val gridDist = hypot(dxFinal.toDouble(), dyFinal.toDouble()).toFloat()
-        val rssiDist = ProximityEngine.estimateDistanceMeters(currentRssi)
-        val blendedDist = (0.45f * gridDist + 0.55f * rssiDist).coerceIn(0.2f, 25f)
-
-        val rawBearing = ((Math.toDegrees(atan2(dxFinal.toDouble(), dyFinal.toDouble())).toFloat()) + 360f) % 360f
         smoothedBearingDeg = smoothedBearingDeg?.let { prev ->
-            val diff = CompassEngine.shortestSignedDelta(prev, rawBearing)
-            (prev + diff * 0.80f + 360f) % 360f
-        } ?: rawBearing
+            val diff = CompassEngine.shortestSignedDelta(prev, candidateHeading)
+            (prev + diff * alpha + 360f) % 360f
+        } ?: candidateHeading
+
+        // Compute honest directional lock confidence (0..98%) from sweep coverage + signal contrast
+        val contrastScore = (rssiSpread / 6.0f).coerceIn(0f, 1f)
+        val sweepScore = (activeBinCount / 8f).coerceIn(0f, 1f)
+        val walkBonus = if (walkGradientHeading != null) 0.22f else 0f
+        lastConfidencePct = ((contrastScore * 0.52f + sweepScore * 0.38f + walkBonus) * 100f)
+            .roundToInt()
+            .coerceIn(12, 96)
 
         trackingHint = when {
-            lastConfidencePct >= 75 -> "High-precision 2D lock (${lastConfidencePct}%)"
-            spatialSpanMeters < 1.2f && distinctWedges < 4 -> "Walk 2–3 steps in an L-shape to pinpoint (${lastConfidencePct}%)"
-            spatialSpanMeters < 1.2f -> "Take 2–3 steps to sharpen direction (${lastConfidencePct}%)"
-            else -> "Refining 2D position (${lastConfidencePct}%)"
+            walkGradientHeading != null && walkGradientHeading != walkDir ->
+                "Signal weakened — turn back toward arrow"
+            walkGradientHeading != null ->
+                "Signal rising — keep heading forward"
+            lastConfidencePct >= 72 ->
+                "Strong directional lock (${lastConfidencePct}%)"
+            activeBinCount < 4 ->
+                "Turn slowly around to lock direction"
+            rssiSpread < 2.0f ->
+                "Hold phone at chest & turn slowly"
+            else ->
+                "Refining direction (${lastConfidencePct}%)"
         }
 
         return TrackerSnapshot(
             peakHeading = smoothedBearingDeg,
-            peakRssi = currentRssi,
-            estimatedDistanceMeters = blendedDist,
+            peakRssi = bestBinRssi.takeIf { it > -190f } ?: filteredRssi,
+            estimatedDistanceMeters = estDist,
             confidencePercent = lastConfidencePct,
             stepsDetected = stepsDetected,
             coveragePercent = coveragePct,
             hint = trackingHint
         )
     }
+
+    private fun updateBin(idx: Int, rssi: Float, weightAdd: Float, nowMs: Long) {
+        val b = bins[idx]
+        val ageMs = if (b.lastUpdatedMs == 0L) 99_999L else (nowMs - b.lastUpdatedMs).coerceAtLeast(0L)
+        if (b.emaRssi.isNaN() || ageMs > 18_000L) {
+            b.emaRssi = rssi
+            b.weight = weightAdd
+        } else {
+            // Fast adaptation to current RSSI in this direction
+            val blend = if (weightAdd >= 0.9f) 0.45f else 0.22f
+            b.emaRssi = b.emaRssi * (1f - blend) + rssi * blend
+            b.weight = (b.weight * 0.88f + weightAdd).coerceAtMost(4.0f)
+        }
+        b.lastUpdatedMs = nowMs
+    }
+
+    private fun decayAllBins(factor: Float) {
+        for (b in bins) {
+            b.weight *= factor
+        }
+    }
 }
 
 /**
- * Tilt-invariant 60Hz Gyroscope + RotationVector heading engine paired with real-time
- * Pedestrian Dead Reckoning (PDR) stride detection and [DirectionalSignalTracker] 2D Bayesian Grid.
+ * Tilt-invariant 60Hz Gyroscope + RotationVector heading engine paired with a strict
+ * vertical-bounce walking step detector (immune to hand waves/tilts) and [DirectionalSignalTracker].
  */
 class CompassEngine(context: Context) : SensorEventListener {
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -422,12 +385,14 @@ class CompassEngine(context: Context) : SensorEventListener {
     private var headingInitialized = false
     private var hasRotationMatrix = false
     private var lastGyroTimestampNs: Long = 0L
+    private var lastGyroSpeedRadS: Float = 0f
     private var isRunning = false
 
-    // Permission-free stride detector on TYPE_LINEAR_ACCELERATION
-    private var linAccEma: Float = 0f
-    private var stepArmed: Boolean = true
-    private var lastStepTimeMs: Long = 0L
+    // Strict vertical-axis walking step detector (immune to hand rotation/waving!)
+    private var verticalAccEma: Float = 0f
+    private var peakArmed: Boolean = true
+    private var lastBounceTimeMs: Long = 0L
+    private var consecutiveBounces: Int = 0
 
     private val tracker = DirectionalSignalTracker()
 
@@ -477,12 +442,17 @@ class CompassEngine(context: Context) : SensorEventListener {
         sensorManager?.unregisterListener(this)
     }
 
-    fun recordRssiAtCurrentHeading(filteredRssi: Float, nowMs: Long = System.currentTimeMillis()) {
+    fun recordRssiAtCurrentHeading(
+        filteredRssi: Float,
+        sourceKey: String = BleRadar.SOURCE_GATT,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
         val current = _state.value
         val snap = tracker.pushSample(
             filteredRssi = filteredRssi,
             headingDeg = current.azimuthDegrees,
             headingReady = headingInitialized,
+            sourceKey = sourceKey,
             nowMs = nowMs
         )
         _state.value = current.copy(
@@ -499,6 +469,8 @@ class CompassEngine(context: Context) : SensorEventListener {
 
     fun resetBestHeading() {
         tracker.reset()
+        consecutiveBounces = 0
+        lastBounceTimeMs = 0L
         _state.value = _state.value.copy(
             strongestSignalHeading = null,
             strongestSignalRssi = null,
@@ -507,48 +479,60 @@ class CompassEngine(context: Context) : SensorEventListener {
             stepsDetected = 0,
             sweepCoveragePercent = 0,
             hasDirectionalLock = false,
-            trackingHint = "Walk 2–3 steps or turn slowly to pinpoint"
+            trackingHint = "Turn slowly around to lock direction"
         )
     }
 
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
             Sensor.TYPE_LINEAR_ACCELERATION -> {
-                val mag = sqrt(
-                    event.values[0] * event.values[0] +
-                        event.values[1] * event.values[1] +
-                        event.values[2] * event.values[2]
-                )
-                linAccEma = 0.28f * mag + 0.72f * linAccEma
+                if (!hasRotationMatrix || !headingInitialized) return
+                // Project linear acceleration onto WORLD VERTICAL UP axis (row 2 of rotationMatrix).
+                // Real walking produces periodic vertical heel-strike impulses; hand turning/tilting does not!
+                val ax = event.values[0]
+                val ay = event.values[1]
+                val az = event.values[2]
+                val accWorldUp = abs(ax * rotationMatrix[6] + ay * rotationMatrix[7] + az * rotationMatrix[8])
+                verticalAccEma = 0.30f * accWorldUp + 0.70f * verticalAccEma
+
                 val now = System.currentTimeMillis()
-                // Schmitt-trigger stride detector: rises above 1.55 m/s² -> counts 1 step, re-arms below 0.85 m/s²
-                if (stepArmed && linAccEma >= 1.55f && (now - lastStepTimeMs) >= 380L && headingInitialized) {
-                    stepArmed = false
-                    lastStepTimeMs = now
-                    tracker.recordStep(
-                        headingDeg = fusedAzimuthDeg,
-                        stepLengthMeters = 0.68f,
-                        headingReady = true
-                    )
-                    val (updatedBearing, updatedDist) = tracker.currentBearingSnapshot()
-                    _state.value = _state.value.copy(
-                        stepsDetected = tracker.stepsDetected,
-                        strongestSignalHeading = updatedBearing ?: _state.value.strongestSignalHeading,
-                        estimatedTargetDistanceMeters = updatedDist ?: _state.value.estimatedTargetDistanceMeters
-                    )
-                } else if (!stepArmed && linAccEma <= 0.85f) {
-                    stepArmed = true
+                // Ignore rapid phone twisting/waving (gyro speed > 1.35 rad/s)
+                val phoneSteady = lastGyroSpeedRadS < 1.35f
+
+                if (peakArmed && phoneSteady && verticalAccEma >= 2.25f) {
+                    val dt = now - lastBounceTimeMs
+                    if (dt in 380L..950L) {
+                        consecutiveBounces++
+                        if (consecutiveBounces >= 2) {
+                            tracker.recordVerifiedStep(
+                                headingDeg = fusedAzimuthDeg,
+                                headingReady = true,
+                                nowMs = now
+                            )
+                            _state.value = _state.value.copy(stepsDetected = tracker.stepsDetected)
+                        }
+                    } else if (dt > 950L || lastBounceTimeMs == 0L) {
+                        consecutiveBounces = 1
+                    }
+                    if (dt >= 380L || lastBounceTimeMs == 0L) {
+                        peakArmed = false
+                        lastBounceTimeMs = now
+                    }
+                } else if (!peakArmed && verticalAccEma <= 1.05f) {
+                    peakArmed = true
                 }
             }
 
             Sensor.TYPE_GYROSCOPE -> {
                 val ts = event.timestamp
+                val gx = event.values[0]
+                val gy = event.values[1]
+                val gz = event.values[2]
+                lastGyroSpeedRadS = sqrt(gx * gx + gy * gy + gz * gz)
+
                 if (lastGyroTimestampNs != 0L && headingInitialized) {
                     val dt = (ts - lastGyroTimestampNs) * 1e-9f
                     if (dt in 0.0001f..0.25f) {
-                        val gx = event.values[0]
-                        val gy = event.values[1]
-                        val gz = event.values[2]
                         val omegaWorldUpRad = if (hasRotationMatrix) {
                             gx * rotationMatrix[6] + gy * rotationMatrix[7] + gz * rotationMatrix[8]
                         } else {

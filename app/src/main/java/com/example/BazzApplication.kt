@@ -68,7 +68,7 @@ class BazzApplication : Application() {
         deviceManager.onLiveGattRssi = { addr, name, rssi ->
             bleRadar.pushConnectedGattRssi(addr, name, rssi)
             bleRadar.state.value.activeReading?.let { reading ->
-                compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
+                compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi, reading.sourceLabel)
             }
         }
         deviceManager.onConnectedAddressesChanged = { connectedAddrs ->

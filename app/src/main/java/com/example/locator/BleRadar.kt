@@ -40,9 +40,12 @@ data class BleRadarState(
 )
 
 /**
- * Live Bluetooth locator fusing BOTH:
- * 1) Real-time connected BluetoothGatt RSSI (`readRemoteRssi()`) for actively connected earbuds, AND
- * 2) Low-latency BLE advertisement scanning with smart MAC + device-name matching (handles rotating BLE RPA MACs).
+ * Live Bluetooth locator separating Connected GATT RSSI (`readRemoteRssi()`) from BLE Advertisement
+ * scanning into isolated Kalman filters and maps.
+ *
+ * CRITICAL: Connected earbuds often emit BLE advertisements at 10–18 dB lower TX power than the active
+ * connected Bluetooth GATT link. Keeping them strictly separated prevents 15 dB source-flip jumps
+ * that would otherwise corrupt directional finding.
  */
 class BleRadar(
     private val context: Context,
@@ -51,8 +54,11 @@ class BleRadar(
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val adapter: BluetoothAdapter? get() = bluetoothManager?.adapter
 
-    private val filters = mutableMapOf<String, RssiFilter>()
-    private val readings = linkedMapOf<String, RadarTargetReading>()
+    private val gattFilters = mutableMapOf<String, RssiFilter>()
+    private val gattReadings = linkedMapOf<String, RadarTargetReading>()
+
+    private val bleFilters = mutableMapOf<String, RssiFilter>()
+    private val bleReadings = linkedMapOf<String, RadarTargetReading>()
 
     private val _state = MutableStateFlow(BleRadarState())
     val state: StateFlow<BleRadarState> = _state.asStateFlow()
@@ -72,16 +78,15 @@ class BleRadar(
 
     /**
      * Ingests a real hardware RSSI reading from [android.bluetooth.BluetoothGatt.readRemoteRssi]
-     * for the currently connected earphones — essential because connected earbuds often stop
-     * emitting BLE scan advertisements.
+     * for the currently connected earphones using its own dedicated Kalman filter.
      */
     fun pushConnectedGattRssi(address: String, name: String, rssi: Int) {
         val now = System.currentTimeMillis()
         val key = address.uppercase()
-        val filter = filters.getOrPut(key) { RssiFilter(processNoiseQ = 0.95f, measurementNoiseR = 5.5f) }
+        val filter = gattFilters.getOrPut(key) { RssiFilter(processNoiseQ = 0.85f, measurementNoiseR = 5.5f) }
         val filtered = filter.pushSample(rssi, now)
         val zone = ProximityEngine.classify(filtered.filteredRssi, filtered.trend, now, now)
-        val distMeters = ProximityEngine.estimateDistanceMeters(filtered.filteredRssi)
+        val distMeters = ProximityEngine.estimateDistanceMeters(filtered.filteredRssi, txPowerAt1m = -52f)
 
         val reading = RadarTargetReading(
             address = address,
@@ -93,15 +98,12 @@ class BleRadar(
             trend = filtered.trend,
             zone = zone,
             history = filtered.history,
-            sourceLabel = "Live Bluetooth Link",
+            sourceLabel = SOURCE_GATT,
             lastSeenMs = now
         )
-        readings[key] = reading
+        gattReadings[key] = reading
 
-        val sortedNearby = readings.values
-            .filter { now - it.lastSeenMs < 25_000L }
-            .sortedByDescending { it.filteredRssi }
-            .take(12)
+        val sortedNearby = buildNearbyList(now)
 
         _state.value = _state.value.copy(
             bluetoothEnabled = true,
@@ -209,7 +211,7 @@ class BleRadar(
         }
         _state.value = _state.value.copy(
             isScanning = false,
-            statusMessage = if (readings.isEmpty()) "Radar paused." else "Radar paused · Showing last signal."
+            statusMessage = if (gattReadings.isEmpty() && bleReadings.isEmpty()) "Radar paused." else "Radar paused · Showing last signal."
         )
     }
 
@@ -221,10 +223,10 @@ class BleRadar(
             ?.takeIf { it.isNotBlank() } ?: "BLE Device (${address.takeLast(5)})"
 
         val now = System.currentTimeMillis()
-        val filter = filters.getOrPut(key) { RssiFilter() }
+        val filter = bleFilters.getOrPut(key) { RssiFilter(processNoiseQ = 0.75f, measurementNoiseR = 6.2f) }
         val filtered = filter.pushSample(result.rssi, now)
         val zone = ProximityEngine.classify(filtered.filteredRssi, filtered.trend, now, now)
-        val distMeters = ProximityEngine.estimateDistanceMeters(filtered.filteredRssi)
+        val distMeters = ProximityEngine.estimateDistanceMeters(filtered.filteredRssi, txPowerAt1m = -59f)
 
         val reading = RadarTargetReading(
             address = address,
@@ -236,10 +238,10 @@ class BleRadar(
             trend = filtered.trend,
             zone = zone,
             history = filtered.history,
-            sourceLabel = "BLE Advertisement",
+            sourceLabel = SOURCE_BLE_ADV,
             lastSeenMs = now
         )
-        readings[key] = reading
+        bleReadings[key] = reading
 
         // Inspect Google Fast Pair 0xFE2C service data & manufacturer data for battery frames
         val record = result.scanRecord
@@ -257,10 +259,7 @@ class BleRadar(
 
         val current = _state.value
         val active = resolveActiveReading(current.trackedAddress, current.trackedName)
-        val sortedNearby = readings.values
-            .filter { now - it.lastSeenMs < 25_000L }
-            .sortedByDescending { it.filteredRssi }
-            .take(12)
+        val sortedNearby = buildNearbyList(now)
 
         _state.value = current.copy(
             activeReading = active,
@@ -270,19 +269,41 @@ class BleRadar(
         )
     }
 
+    private fun buildNearbyList(now: Long): List<RadarTargetReading> {
+        val merged = linkedMapOf<String, RadarTargetReading>()
+        bleReadings.forEach { (k, v) -> if (now - v.lastSeenMs < 25_000L) merged[k] = v }
+        gattReadings.forEach { (k, v) -> if (now - v.lastSeenMs < 25_000L) merged[k] = v }
+        return merged.values.sortedByDescending { it.filteredRssi }.take(12)
+    }
+
     private fun resolveActiveReading(trackedAddress: String?, trackedName: String?): RadarTargetReading? {
         val now = System.currentTimeMillis()
-        // 1. Exact MAC match (works for GATT RSSI and static BLE addresses)
+        // 1. ALWAYS prefer a fresh Connected GATT reading first! Never mix BLE Adv packets over active GATT.
         if (!trackedAddress.isNullOrBlank()) {
-            val exact = readings[trackedAddress.uppercase()]
-            if (exact != null && (now - exact.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS) {
-                return exact
+            val gattExact = gattReadings[trackedAddress.uppercase()]
+            if (gattExact != null && (now - gattExact.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS) {
+                return gattExact
             }
         }
-        // 2. Smart name match (handles rotating BLE RPA MAC addresses on OnePlus/OPPO/AirPods/etc.)
+        val anyFreshGatt = gattReadings.values
+            .filter { (now - it.lastSeenMs) <= GATT_PRIORITY_WINDOW_MS }
+            .firstOrNull { r ->
+                trackedName.isNullOrBlank() ||
+                    r.name.equals(trackedName, ignoreCase = true) ||
+                    r.name.contains(trackedName, ignoreCase = true)
+            }
+        if (anyFreshGatt != null) return anyFreshGatt
+
+        // 2. Fallback to BLE Advertisements only when Connected GATT is unavailable/stale (> 3s)
+        if (!trackedAddress.isNullOrBlank()) {
+            val bleExact = bleReadings[trackedAddress.uppercase()]
+            if (bleExact != null && (now - bleExact.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS) {
+                return bleExact
+            }
+        }
         if (!trackedName.isNullOrBlank()) {
             val targetLow = trackedName.trim().lowercase()
-            val nameMatch = readings.values
+            val nameMatch = bleReadings.values
                 .filter { (now - it.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS }
                 .filter { r ->
                     val rLow = r.name.trim().lowercase()
@@ -291,11 +312,13 @@ class BleRadar(
                 .maxByOrNull { it.filteredRssi }
             if (nameMatch != null) return nameMatch
         }
-        // 3. Preserve recent exact reading even if slightly stale, or strongest nearby beacon if nothing tracked
+
+        // 3. Preserve most recent tracked GATT/BLE reading even if aging out
         if (!trackedAddress.isNullOrBlank()) {
-            readings[trackedAddress.uppercase()]?.let { return it }
+            gattReadings[trackedAddress.uppercase()]?.let { return it }
+            bleReadings[trackedAddress.uppercase()]?.let { return it }
         }
-        return readings.values
+        return bleReadings.values
             .filter { (now - it.lastSeenMs) <= ProximityEngine.SIGNAL_TIMEOUT_MS }
             .maxByOrNull { it.filteredRssi }
     }
@@ -309,5 +332,11 @@ class BleRadar(
                 activeReading = active.copy(zone = ProximityZone.SIGNAL_LOST)
             )
         }
+    }
+
+    companion object {
+        const val SOURCE_GATT = "Live Bluetooth Link"
+        const val SOURCE_BLE_ADV = "BLE Advertisement"
+        private const val GATT_PRIORITY_WINDOW_MS = 3_000L
     }
 }

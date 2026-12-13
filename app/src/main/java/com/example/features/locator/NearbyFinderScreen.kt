@@ -22,12 +22,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,6 +67,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.audio.LocateAudioTarget
@@ -70,6 +75,7 @@ import com.example.core.database.SavedDeviceEntity
 import com.example.core.permissions.PermissionManager
 import com.example.core.permissions.PermissionSnapshot
 import com.example.deviceengine.ActiveDeviceSession
+import com.example.locator.BleRadar
 import com.example.locator.BleRadarState
 import com.example.locator.CompassHeadingState
 import com.example.locator.LastKnownLocationProvider
@@ -200,22 +206,24 @@ fun NearbyFinderScreen(
         else -> null
     }
 
-    // Convert arrow into the glowing "here" dot ONLY when the phone is very near (practically touching)
-    // the earphone: sustained filtered RSSI >= -42 dBm (~20 cm), with hysteresis back to arrow below -46 dBm
-    // so a single noisy RF spike never flickers the arrow into a dot prematurely.
+    // Convert arrow into the glowing "here" dot ONLY when the phone is right beside / touching the earbuds.
+    // Threshold is calibrated per RF source (Connected GATT transmits ~7 dB stronger than BLE Adv).
     var isRightHere by remember { mutableStateOf(false) }
     var veryCloseConsecutiveCount by remember { mutableStateOf(0) }
     val currentFilteredRssi = activeReading?.filteredRssi
-    LaunchedEffect(currentFilteredRssi, usingBluetoothMode, activeReading?.lastSeenMs) {
+    val isGattSource = activeReading?.sourceLabel == BleRadar.SOURCE_GATT
+    val enterHereDbm = if (isGattSource) -39f else -46f
+    val exitHereDbm = enterHereDbm - 4f
+    LaunchedEffect(currentFilteredRssi, usingBluetoothMode, activeReading?.lastSeenMs, isGattSource) {
         if (!usingBluetoothMode || currentFilteredRssi == null) {
             veryCloseConsecutiveCount = 0
             isRightHere = false
-        } else if (currentFilteredRssi >= -42f) {
+        } else if (currentFilteredRssi >= enterHereDbm) {
             veryCloseConsecutiveCount++
             if (veryCloseConsecutiveCount >= 2) {
                 isRightHere = true
             }
-        } else if (currentFilteredRssi < -46f) {
+        } else if (currentFilteredRssi < exitHereDbm) {
             veryCloseConsecutiveCount = 0
             isRightHere = false
         }
@@ -292,74 +300,26 @@ fun NearbyFinderScreen(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                     Text(
                         text = "FINDING",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = 1.6.sp
                         ),
-                        color = PureWhite.copy(alpha = 0.72f)
+                        color = PureWhite.copy(alpha = 0.72f),
+                        maxLines = 1
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = session.deviceName,
                         style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                         color = PureWhite,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = Color.Black.copy(alpha = 0.24f)
-                        ) {
-                            Text(
-                                text = when {
-                                    usingBluetoothMode -> "${activeReading!!.sourceLabel} · ${activeReading.filteredRssi.toInt()} dBm"
-                                    usingGpsMode -> "Live GPS Bearing · ±${gpsTarget!!.phoneAccuracyMeters.toInt()}m"
-                                    else -> "Scanning Bluetooth & GPS…"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = PureWhite.copy(alpha = 0.90f),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
-                        if (usingBluetoothMode && compassState.lockConfidencePercent > 0) {
-                            val confColor = when {
-                                compassState.lockConfidencePercent >= 70 -> Color(0xFF39D98A)
-                                compassState.lockConfidencePercent >= 40 -> Color(0xFFFFAD55)
-                                else -> PureWhite.copy(alpha = 0.65f)
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = Color.Black.copy(alpha = 0.28f),
-                                modifier = Modifier.testTag("precision_confidence_badge")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .background(confColor, CircleShape)
-                                    )
-                                    Text(
-                                        text = "Lock ${compassState.lockConfidencePercent}%",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = PureWhite.copy(alpha = 0.92f)
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
 
                 Row(
@@ -376,13 +336,15 @@ fun NearbyFinderScreen(
                             text = if (useFeet) "ft" else "m",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = PureWhite,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
                         )
                     }
                     IconButton(
                         onClick = onResetSweep,
                         modifier = Modifier
-                            .size(38.dp)
+                            .requiredSize(40.dp)
                             .background(Color.Black.copy(alpha = 0.28f), CircleShape)
                             .testTag("precision_reset_sweep")
                     ) {
@@ -390,18 +352,79 @@ fun NearbyFinderScreen(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Recalibrate Sweep",
                             tint = PureWhite,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.weight(0.55f))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            // CENTER HERO: REAL-TIME APPLE PRECISION FINDING ARROW
+            // FULL-WIDTH STATUS PILL ROW (never squishes on any screen width!)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color.Black.copy(alpha = 0.24f)
+                ) {
+                    Text(
+                        text = when {
+                            usingBluetoothMode -> {
+                                val shortSrc = if (isGattSource) "Bluetooth" else "BLE Signal"
+                                "$shortSrc · ${activeReading!!.filteredRssi.toInt()} dBm"
+                            }
+                            usingGpsMode -> "Live GPS · ±${gpsTarget!!.phoneAccuracyMeters.toInt()}m"
+                            else -> "Scanning Bluetooth & GPS…"
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = PureWhite.copy(alpha = 0.92f),
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+                if (usingBluetoothMode && compassState.lockConfidencePercent > 0) {
+                    val confColor = when {
+                        compassState.lockConfidencePercent >= 70 -> Color(0xFF39D98A)
+                        compassState.lockConfidencePercent >= 40 -> Color(0xFFFFAD55)
+                        else -> PureWhite.copy(alpha = 0.72f)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.Black.copy(alpha = 0.28f),
+                        modifier = Modifier.testTag("precision_confidence_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(confColor, CircleShape)
+                            )
+                            Text(
+                                text = "Lock ${compassState.lockConfidencePercent}%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = PureWhite.copy(alpha = 0.94f),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+
+            // CENTER HERO: RESPONSIVE APPLE PRECISION FINDING ARROW (never crushes header or footer!)
             Box(
                 modifier = Modifier
-                    .size(306.dp)
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp)
                     .testTag("precision_arrow_canvas"),
                 contentAlignment = Alignment.Center
             ) {
@@ -413,11 +436,12 @@ fun NearbyFinderScreen(
                     compassAzimuthDeg = compassState.azimuthDegrees,
                     signalStrength = animatedStrength,
                     lockConfidence = if (usingGpsMode) 1f else (compassState.lockConfidencePercent / 100f).coerceIn(0f, 1f),
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxHeight(0.92f)
+                        .widthIn(max = 286.dp)
+                        .aspectRatio(1f)
                 )
             }
-
-            Spacer(modifier = Modifier.weight(0.45f))
 
             if (!locationServiceEnabled && !usingBluetoothMode) {
                 Surface(
@@ -498,28 +522,26 @@ fun NearbyFinderScreen(
                             append("${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection}")
                         }
                         if (usingBluetoothMode) {
-                            if (compassState.stepsDetected > 0) {
-                                append(" · ${compassState.stepsDetected} steps")
-                            }
                             append(" · ${compassState.trackingHint}")
                         } else if (usingGpsMode) {
                             append(" · Guided by live phone GPS")
                         } else {
-                            append(" · Turn slowly or walk 2–3 steps to pinpoint")
+                            append(" · Turn slowly around to lock direction")
                         }
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = PureWhite.copy(alpha = 0.72f)
+                    color = PureWhite.copy(alpha = 0.74f),
+                    maxLines = 2
                 )
             }
 
-            Spacer(modifier = Modifier.height(26.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
-            // BOTTOM CIRCULAR ACTION BUTTONS
+            // BOTTOM CIRCULAR ACTION BUTTONS (requiredSize guarantees perfect circles!)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 6.dp),
+                    .padding(bottom = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -528,7 +550,7 @@ fun NearbyFinderScreen(
                     shape = CircleShape,
                     color = Color.Black.copy(alpha = 0.34f),
                     modifier = Modifier
-                        .size(64.dp)
+                        .requiredSize(62.dp)
                         .testTag("nearby_back_button")
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -536,7 +558,7 @@ fun NearbyFinderScreen(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Close Precision Finder",
                             tint = PureWhite,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(26.dp)
                         )
                     }
                 }
@@ -544,8 +566,8 @@ fun NearbyFinderScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         text = if (isSoundPlaying) "Playing Chirp…" else "Tap to Ring",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = PureWhite.copy(alpha = 0.78f)
+                        style = MaterialTheme.typography.labelMedium,
+                        color = PureWhite.copy(alpha = 0.82f)
                     )
                 }
 
@@ -557,7 +579,7 @@ fun NearbyFinderScreen(
                     shape = CircleShape,
                     color = if (isSoundPlaying) PureWhite else Color.Black.copy(alpha = 0.34f),
                     modifier = Modifier
-                        .size(64.dp)
+                        .requiredSize(62.dp)
                         .testTag("precision_play_sound_button")
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -565,7 +587,7 @@ fun NearbyFinderScreen(
                             imageVector = if (isSoundPlaying) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
                             contentDescription = if (isSoundPlaying) "Stop Sound" else "Play Locate Sound",
                             tint = if (isSoundPlaying) Color(0xFF159C32) else PureWhite,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(26.dp)
                         )
                     }
                 }

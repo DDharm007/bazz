@@ -491,9 +491,11 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
             app.locationProvider.startLiveLocationUpdates()
 
             // Seed compass peak immediately if we already have a fresh Bluetooth reading
+            var lastFedTimestampMs = 0L
             radarState.value.activeReading?.let { reading ->
                 if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
-                    app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
+                    lastFedTimestampMs = reading.lastSeenMs
+                    app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi, reading.sourceLabel)
                 }
             }
 
@@ -503,8 +505,11 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
                     app.deviceManager.pollActiveGattRssi()
                     app.bleRadar.checkSignalTimeout()
                     radarState.value.activeReading?.let { reading ->
-                        if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
-                            app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
+                        if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST &&
+                            reading.lastSeenMs != lastFedTimestampMs
+                        ) {
+                            lastFedTimestampMs = reading.lastSeenMs
+                            app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi, reading.sourceLabel)
                         }
                     }
                     delay(200)
@@ -526,7 +531,7 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
             app.deviceManager.pollActiveGattRssi()
             radarState.value.activeReading?.let { reading ->
                 if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
-                    app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
+                    app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi, reading.sourceLabel)
                 }
             }
         }
