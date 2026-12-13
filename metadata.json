@@ -1,0 +1,6 @@
+{
+  "name": "Bazz",
+  "description": "Universal wireless audio companion featuring interactive 3D earbud visualization, real Bluetooth battery & charging telemetry, Sound Studio EQ, Touch Studio, and BLE Find My locating.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
