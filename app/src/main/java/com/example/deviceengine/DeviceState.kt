@@ -74,6 +74,8 @@ data class ActiveDeviceSession(
     val model: SupportedDeviceModel = SupportedDeviceModel.ONEPLUS_NORD_BUDS_3R,
     val capabilities: DeviceCapabilities,
     val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val activeProfileLabel: String? = null,
+    val liveRssiDbm: Int? = null,
     val firmwareVersion: String? = null,
     val battery: DeviceBatterySnapshot = DeviceBatterySnapshot(),
     val visualState: DeviceVisualState = DeviceVisualState.CASE_OPEN,

@@ -65,6 +65,15 @@ class BazzApplication : Application() {
             }
         )
         compassEngine = CompassEngine(this)
+        deviceManager.onLiveGattRssi = { addr, name, rssi ->
+            bleRadar.pushConnectedGattRssi(addr, name, rssi)
+            bleRadar.state.value.activeReading?.let { reading ->
+                compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
+            }
+        }
+        deviceManager.onConnectedAddressesChanged = { connectedAddrs ->
+            deviceDiscovery.updateConnectedAddresses(connectedAddrs)
+        }
         headTrackingEngine = HeadTrackingEngine(this)
         equalizerEngine = EqualizerEngine()
         soundManager = SoundManager(appScope)

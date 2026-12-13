@@ -47,12 +47,15 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
     val discoveryState = app.deviceDiscovery.state
     val radarState = app.bleRadar.state
     val compassState = app.compassEngine.state
+    val livePhoneLocation = app.locationProvider.liveLocation
+    val locationServiceEnabled = app.locationProvider.locationServiceEnabled
     val headTrackingState = app.headTrackingEngine.state
     val eqState = app.equalizerEngine.uiState
     val activeLocateAudio = app.soundManager.activeTarget
 
     private var loudSoundLimiter: DynamicsProcessing? = null
     private var sleepPauseJob: Job? = null
+    private var rssiPollJob: Job? = null
 
     val settings: StateFlow<UserSettings> = app.preferences.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserSettings())
@@ -92,19 +95,17 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             while (true) {
-                delay(2_000)
-                app.bleRadar.checkSignalTimeout()
-                radarState.value.activeReading?.let { reading ->
-                    app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
-                }
+                delay(4_000)
+                app.deviceManager.refreshConnectedAudioDevices()
             }
         }
     }
 
     fun refreshPermissions() {
         _permissions.value = PermissionManager.snapshot(app)
-        app.deviceDiscovery.refreshPairedDevices()
+        app.deviceManager.ensureProfileProxies()
         app.deviceManager.refreshConnectedAudioDevices()
+        app.deviceDiscovery.refreshPairedDevices()
     }
 
     fun clearFeedback() {
@@ -129,6 +130,21 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     v?.vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
                 }
+            }
+        }
+    }
+
+    fun triggerAlignmentHaptic(strong: Boolean = false) {
+        if (!settings.value.hapticsEnabled) return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = app.getSystemService(VibratorManager::class.java)
+                val effect = if (strong) VibrationEffect.EFFECT_DOUBLE_CLICK else VibrationEffect.EFFECT_TICK
+                vm?.defaultVibrator?.vibrate(VibrationEffect.createPredefined(effect))
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                @Suppress("DEPRECATION")
+                val v = app.getSystemService(Vibrator::class.java)
+                v?.vibrate(VibrationEffect.createOneShot(if (strong) 36L else 12L, VibrationEffect.DEFAULT_AMPLITUDE))
             }
         }
     }
@@ -339,7 +355,7 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
     fun connectDevice(address: String, name: String) {
         triggerSubtleHaptic()
         app.deviceManager.connectToDeviceAddress(address, name)
-        app.bleRadar.setTrackedDevice(address)
+        app.bleRadar.setTrackedDevice(address, name)
     }
 
     fun selectPreviewModel(model: SupportedDeviceModel) {
@@ -461,30 +477,67 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
         postFeedback(msg)
     }
 
-    // Locator
+    // Locator & Precision Finding
     fun startRadar() {
         triggerSubtleHaptic()
-        app.bleRadar.startScanning(session.value.address)
+        val currentSession = session.value
+        app.bleRadar.startScanning(currentSession.address, currentSession.deviceName)
         app.compassEngine.start()
+        app.locationProvider.startLiveLocationUpdates()
+
+        rssiPollJob?.cancel()
+        rssiPollJob = viewModelScope.launch {
+            while (true) {
+                app.deviceManager.pollActiveGattRssi()
+                app.bleRadar.checkSignalTimeout()
+                radarState.value.activeReading?.let { reading ->
+                    if (reading.zone != com.example.locator.ProximityZone.SIGNAL_LOST) {
+                        app.compassEngine.recordRssiAtCurrentHeading(reading.filteredRssi)
+                    }
+                }
+                delay(400)
+            }
+        }
+
         viewModelScope.launch {
             app.repository.logActivity(
-                deviceAddress = session.value.address,
-                deviceName = session.value.deviceName,
+                deviceAddress = currentSession.address,
+                deviceName = currentSession.deviceName,
                 eventType = "FIND_SESSION",
-                title = "Started BLE Radar session",
-                detail = "Scanning live BLE advertisements"
+                title = "Started Precision Finder",
+                detail = "Monitoring live Bluetooth RSSI, compass & GPS"
             )
         }
     }
 
     fun stopRadar() {
+        rssiPollJob?.cancel()
+        rssiPollJob = null
         app.bleRadar.stopScanning()
         app.compassEngine.stop()
+        app.locationProvider.stopLiveLocationUpdates()
+    }
+
+    fun resetPrecisionCompass() {
+        triggerSubtleHaptic()
+        app.compassEngine.resetBestHeading()
+        postFeedback("Sweep recalibrated — turn slowly 360° to lock signal direction.")
+    }
+
+    fun startLiveLocationOnly() {
+        app.locationProvider.startLiveLocationUpdates()
+    }
+
+    fun stopLiveLocationOnly() {
+        if (rssiPollJob == null) {
+            app.locationProvider.stopLiveLocationUpdates()
+        }
     }
 
     fun trackRadarBeacon(address: String) {
         triggerSubtleHaptic()
-        app.bleRadar.setTrackedDevice(address)
+        val beaconName = radarState.value.nearbyBeacons.firstOrNull { it.address.equals(address, ignoreCase = true) }?.name
+        app.bleRadar.setTrackedDevice(address, beaconName)
         app.compassEngine.resetBestHeading()
     }
 
@@ -564,9 +617,11 @@ class BazzViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         sleepPauseJob?.cancel()
+        rssiPollJob?.cancel()
         runCatching { loudSoundLimiter?.release() }
         app.bleRadar.stopScanning()
         app.compassEngine.stop()
+        app.locationProvider.stopLiveLocationUpdates()
         app.headTrackingEngine.stop()
         app.soundManager.stop()
     }

@@ -1,14 +1,24 @@
 package com.example.deviceengine
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothLeAudio
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import com.example.core.bluetooth.BluetoothEventBus
 import com.example.core.bluetooth.BluetoothSystemEvent
 import com.example.core.database.BazzPreferences
@@ -33,9 +43,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * Universal Device Engine orchestrating real Bluetooth A2DP/HFP/GATT state, manufacturer adapters
- * (OnePlus Nord Buds 3R & OPPO Enco Air5), honest capability enforcement, battery telemetry,
- * last-known phone GPS capture, and local Room activity logging.
+ * Universal Device Engine orchestrating real Android Bluetooth A2DP, HFP, LE Audio, AudioManager,
+ * and GATT connections, dynamic OS broadcast monitoring (including ACTION_BATTERY_LEVEL_CHANGED),
+ * live GATT RSSI polling (`readRemoteRssi`), manufacturer adapters, and phone GPS capture.
  */
 class DeviceManager(
     private val context: Context,
@@ -49,14 +59,27 @@ class DeviceManager(
     private val adapters: List<DeviceIntegrationAdapter> = listOf(onePlusAdapter, oppoAdapter)
 
     private val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val btAdapter: BluetoothAdapter? get() = btManager?.adapter
 
+    private var a2dpProxy: BluetoothProfile? = null
+    private var headsetProxy: BluetoothProfile? = null
+    private var leAudioProxy: BluetoothProfile? = null
+    private var proxiesRequested = false
+
     private var activeGatt: BluetoothGatt? = null
+    private var gattConnected: Boolean = false
     private var vendorWriteCharacteristic: BluetoothGattCharacteristic? = null
+
+    /** Live RSSI callback fed directly into BleRadar / Precision Finder when GATT is connected. */
+    var onLiveGattRssi: ((address: String, name: String, rssi: Int) -> Unit)? = null
+
+    /** Notifies DeviceDiscovery whenever the set of truly connected addresses changes. */
+    var onConnectedAddressesChanged: ((Set<String>) -> Unit)? = null
 
     private val genericCapabilities = DeviceCapabilities(
         model = SupportedDeviceModel.GENERIC_WIRELESS,
-        driverSpec = "Standard Bluetooth Audio Profile (A2DP / HFP)",
+        driverSpec = "Standard Bluetooth Audio Profile (A2DP / HFP / BLE)",
         supportsAnc = false,
         supportsTransparency = false,
         supportsAdaptiveAnc = false,
@@ -71,7 +94,7 @@ class DeviceManager(
         supportedGestures = emptyList(),
         supportedTouchActions = emptyList(),
         manufacturerAudioPresets = emptyList(),
-        protocolNotes = "Standard Bluetooth audio device. Supports live Android HFP/GATT battery reporting where exposed, Android AudioFX EQ, BLE Radar, and phone-recorded last-known location."
+        protocolNotes = "Standard Bluetooth audio device. Supports live Android A2DP/HFP/GATT connection tracking, OS battery reporting, Android AudioFX EQ, Precision Finder, and phone-recorded last-known GPS."
     )
 
     private val _session = MutableStateFlow(
@@ -87,9 +110,121 @@ class DeviceManager(
     )
     val session: StateFlow<ActiveDeviceSession> = _session.asStateFlow()
 
+    private val dynamicBluetoothReceiver = object : BroadcastReceiver() {
+        @SuppressLint("MissingPermission")
+        override fun onReceive(ctx: Context, intent: Intent) {
+            when (intent.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                        handleBluetoothTurnedOff()
+                    } else if (state == BluetoothAdapter.STATE_ON) {
+                        ensureProfileProxies()
+                        refreshConnectedAudioDevices()
+                    }
+                }
+                BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+                ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
+                    val device = extractBluetoothDevice(intent)
+                    if (state == BluetoothProfile.STATE_CONNECTED && device != null) {
+                        attachLiveDevice(device, profileHint = profileLabelForAction(intent.action))
+                    } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                        // Re-check all profiles in case A2DP stayed connected while HFP dropped, or vice versa
+                        refreshConnectedAudioDevices()
+                    }
+                }
+                BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                    val device = extractBluetoothDevice(intent)
+                    if (device != null && isLikelyAudioOrSupported(device)) {
+                        attachLiveDevice(device, profileHint = "Bluetooth Audio")
+                    } else {
+                        refreshConnectedAudioDevices()
+                    }
+                }
+                BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                    val device = extractBluetoothDevice(intent)
+                    if (device != null && _session.value.address?.equals(device.address, ignoreCase = true) == true) {
+                        handleUnexpectedDisconnect(device.address, runCatching { device.name }.getOrNull())
+                    }
+                    refreshConnectedAudioDevices()
+                }
+                ACTION_BATTERY_LEVEL_CHANGED -> {
+                    val device = extractBluetoothDevice(intent) ?: return
+                    val level = intent.getIntExtra(EXTRA_BATTERY_LEVEL, -1)
+                    if (level in 0..100) {
+                        applyLiveOsBatteryUpdate(device, level)
+                    }
+                }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    refreshConnectedAudioDevices()
+                }
+            }
+        }
+    }
+
     init {
+        registerDynamicReceiver()
         observeBluetoothEvents()
+        ensureProfileProxies()
         refreshConnectedAudioDevices()
+    }
+
+    private fun registerDynamicReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(ACTION_BATTERY_LEVEL_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                addAction(ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED)
+            }
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                context,
+                dynamicBluetoothReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun ensureProfileProxies() {
+        val adapter = btAdapter ?: return
+        if (!adapter.isEnabled || !PermissionManager.hasBluetoothConnect(context)) return
+        if (proxiesRequested && a2dpProxy != null && headsetProxy != null) return
+        proxiesRequested = true
+
+        val listener = object : BluetoothProfile.ServiceListener {
+            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                when (profile) {
+                    BluetoothProfile.A2DP -> a2dpProxy = proxy
+                    BluetoothProfile.HEADSET -> headsetProxy = proxy
+                    BluetoothProfile.LE_AUDIO -> leAudioProxy = proxy
+                }
+                refreshConnectedAudioDevices()
+            }
+
+            override fun onServiceDisconnected(profile: Int) {
+                when (profile) {
+                    BluetoothProfile.A2DP -> a2dpProxy = null
+                    BluetoothProfile.HEADSET -> headsetProxy = null
+                    BluetoothProfile.LE_AUDIO -> leAudioProxy = null
+                }
+            }
+        }
+
+        runCatching { adapter.getProfileProxy(context, listener, BluetoothProfile.A2DP) }
+        runCatching { adapter.getProfileProxy(context, listener, BluetoothProfile.HEADSET) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { adapter.getProfileProxy(context, listener, BluetoothProfile.LE_AUDIO) }
+        }
     }
 
     fun capabilitiesFor(model: SupportedDeviceModel): DeviceCapabilities = when (model) {
@@ -104,11 +239,6 @@ class DeviceManager(
         SupportedDeviceModel.GENERIC_WIRELESS -> null
     }
 
-    /**
-     * Switches the interactive 3D showcase model (OnePlus Nord Buds 3R or OPPO Enco Air5)
-     * when inspecting hardware states prior to or without a live physical pairing.
-     * Clearly marks telemetry as INTERACTIVE_PREVIEW and never fabricates live battery percentages.
-     */
     fun selectPreviewModel(model: SupportedDeviceModel) {
         val current = _session.value
         if (current.connectionStatus == ConnectionStatus.CONNECTED) return
@@ -119,6 +249,8 @@ class DeviceManager(
             manufacturer = model.manufacturer,
             model = model,
             capabilities = caps,
+            activeProfileLabel = null,
+            liveRssiDbm = null,
             battery = DeviceBatterySnapshot(sourceNote = "Connect ${model.displayName} via Bluetooth to read real battery"),
             visualState = DeviceVisualState.CASE_OPEN,
             telemetrySource = TelemetrySource.INTERACTIVE_PREVIEW,
@@ -127,9 +259,6 @@ class DeviceManager(
         )
     }
 
-    /**
-     * Allows user-triggered 3D inspection of any animation state while preserving honest source labeling.
-     */
     fun setPreviewVisualState(state: DeviceVisualState) {
         val current = _session.value
         val source = if (current.connectionStatus == ConnectionStatus.CONNECTED) {
@@ -143,23 +272,133 @@ class DeviceManager(
         )
     }
 
+    /**
+     * Queries all real public Android Bluetooth audio APIs (A2DP proxy, Headset/HFP proxy,
+     * LE Audio proxy, AudioManager active BT outputs, GATT connected devices) to accurately reflect
+     * the user's actual connected earphones right now.
+     */
     @SuppressLint("MissingPermission")
     fun refreshConnectedAudioDevices() {
         val adapter = btAdapter
         if (adapter == null || !adapter.isEnabled) {
-            _session.value = _session.value.copy(
-                connectionStatus = ConnectionStatus.BLUETOOTH_OFF,
-                visualState = DeviceVisualState.DISCONNECTED
-            )
+            handleBluetoothTurnedOff()
             return
         }
         if (!PermissionManager.hasBluetoothConnect(context)) return
 
-        val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
-        val connectedDevice = bonded.firstOrNull { isDeviceAclConnected(it) }
-        if (connectedDevice != null) {
-            attachLiveDevice(connectedDevice)
+        ensureProfileProxies()
+
+        val connectedMap = linkedMapOf<String, Pair<BluetoothDevice, MutableSet<String>>>()
+
+        fun record(dev: BluetoothDevice, profile: String) {
+            val key = dev.address.uppercase()
+            val entry = connectedMap.getOrPut(key) { dev to linkedSetOf() }
+            entry.second.add(profile)
         }
+
+        // 1. Official A2DP profile connected devices
+        runCatching { a2dpProxy?.connectedDevices.orEmpty() }.getOrDefault(emptyList())
+            .forEach { record(it, "A2DP") }
+
+        // 2. Official Headset (HFP) profile connected devices
+        runCatching { headsetProxy?.connectedDevices.orEmpty() }.getOrDefault(emptyList())
+            .forEach { record(it, "HFP") }
+
+        // 3. Official LE Audio profile connected devices (Android 13+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { leAudioProxy?.connectedDevices.orEmpty() }.getOrDefault(emptyList())
+                .forEach { record(it, "LE Audio") }
+        }
+
+        // 4. Official AudioManager active Bluetooth audio outputs (works reliably on Android 12–16!)
+        val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
+        val bondedByAddr = bonded.associateBy { it.address.uppercase() }
+        val bondedByName = bonded.associateBy { runCatching { it.name }.getOrNull()?.trim()?.lowercase().orEmpty() }
+
+        val audioOutputs = runCatching { audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
+        audioOutputs?.forEach { info ->
+            val profileLabel = when {
+                info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "A2DP"
+                info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "HFP"
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.type == AudioDeviceInfo.TYPE_BLE_HEADSET -> "LE Audio"
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER -> "BLE Audio"
+                else -> null
+            } ?: return@forEach
+
+            var matchedDev: BluetoothDevice? = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val addr = runCatching { info.address }.getOrNull()?.trim()?.uppercase()
+                if (!addr.isNullOrBlank() && addr.contains(":")) {
+                    matchedDev = bondedByAddr[addr] ?: runCatching { adapter.getRemoteDevice(addr) }.getOrNull()
+                }
+            }
+            if (matchedDev == null) {
+                val prodName = info.productName?.toString()?.trim()?.lowercase()
+                if (!prodName.isNullOrBlank()) {
+                    matchedDev = bondedByName[prodName] ?: bonded.firstOrNull { dev ->
+                        val dn = runCatching { dev.name }.getOrNull()?.trim()?.lowercase().orEmpty()
+                        dn.isNotBlank() && (dn.contains(prodName) || prodName.contains(dn))
+                    }
+                }
+            }
+            if (matchedDev != null) {
+                record(matchedDev, profileLabel)
+            }
+        }
+
+        // 5. GATT connected audio devices
+        runCatching { btManager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty() }.getOrDefault(emptyList())
+            .filter { isLikelyAudioOrSupported(it) }
+            .forEach { record(it, "BLE GATT") }
+
+        // 6. Reflection fallback for bonded audio devices
+        if (connectedMap.isEmpty()) {
+            bonded.filter { isDeviceAclConnected(it) && isLikelyAudioOrSupported(it) }
+                .forEach { record(it, "Bluetooth Audio") }
+        }
+
+        onConnectedAddressesChanged?.invoke(connectedMap.keys.toSet())
+
+        if (connectedMap.isEmpty()) {
+            val current = _session.value
+            if (current.connectionStatus == ConnectionStatus.CONNECTED ||
+                current.connectionStatus == ConnectionStatus.BLUETOOTH_OFF
+            ) {
+                if (current.connectionStatus == ConnectionStatus.CONNECTED && current.address != null) {
+                    handleUnexpectedDisconnect(current.address, current.deviceName)
+                } else {
+                    _session.value = current.copy(
+                        connectionStatus = ConnectionStatus.DISCONNECTED,
+                        activeProfileLabel = null,
+                        liveRssiDbm = null,
+                        visualState = DeviceVisualState.CASE_OPEN
+                    )
+                }
+            }
+            return
+        }
+
+        // Pick best connected audio device (prefer currently active address if still connected, else supported earbuds, else first A2DP/HFP)
+        val currentAddr = _session.value.address?.uppercase()
+        val chosen = connectedMap[currentAddr]
+            ?: connectedMap.values.firstOrNull { (dev, _) ->
+                detectModel(runCatching { dev.name }.getOrNull(), dev.address) != SupportedDeviceModel.GENERIC_WIRELESS
+            }
+            ?: connectedMap.values.first()
+
+        val profileSummary = chosen.second.joinToString(" · ")
+        attachLiveDevice(chosen.first, profileHint = profileSummary)
+    }
+
+    /**
+     * Requests a real-time hardware RSSI reading from the connected BluetoothGatt link.
+     * Returns true if a GATT readRemoteRssi() request was dispatched.
+     */
+    @SuppressLint("MissingPermission")
+    fun pollActiveGattRssi(): Boolean {
+        val gatt = activeGatt ?: return false
+        if (!gattConnected || !PermissionManager.hasBluetoothConnect(context)) return false
+        return runCatching { gatt.readRemoteRssi() }.getOrDefault(false)
     }
 
     @SuppressLint("MissingPermission")
@@ -167,163 +406,283 @@ class DeviceManager(
         val adapter = btAdapter ?: return
         if (!PermissionManager.hasBluetoothConnect(context)) return
         val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull() ?: return
-        val resolvedName = displayName ?: runCatching { device.name }.getOrNull() ?: "Bluetooth Audio"
+        val resolvedName = displayName?.takeIf { it.isNotBlank() }
+            ?: runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: "Bluetooth Audio"
         val model = detectModel(resolvedName, address)
+        val manufacturer = resolveManufacturer(resolvedName, model)
+
+        // Check if this device is ALREADY OS-connected on any audio profile
+        val alreadyConnected = isAddressCurrentlyConnected(address, resolvedName)
+        if (alreadyConnected) {
+            attachLiveDevice(device, profileHint = "Bluetooth Audio")
+            return
+        }
+
+        // Otherwise show honest CONNECTING state & attempt GATT link + A2DP profile reconnect
         _session.value = _session.value.copy(
             address = address,
             deviceName = resolvedName,
-            manufacturer = model.manufacturer,
+            manufacturer = manufacturer,
             model = model,
             capabilities = capabilitiesFor(model),
-            connectionStatus = ConnectionStatus.CONNECTING
+            connectionStatus = ConnectionStatus.CONNECTING,
+            activeProfileLabel = "Connecting…",
+            liveRssiDbm = null,
+            battery = DeviceBatterySnapshot(sourceNote = "Connecting to $resolvedName…")
         )
-        attachLiveDevice(device)
+        connectGatt(device, autoConnect = true)
     }
 
     @SuppressLint("MissingPermission")
-    private fun attachLiveDevice(device: BluetoothDevice) {
+    private fun isAddressCurrentlyConnected(address: String, name: String): Boolean {
+        val upper = address.uppercase()
+        val a2dpHit = runCatching { a2dpProxy?.connectedDevices.orEmpty() }.getOrDefault(emptyList())
+            .any { it.address.equals(upper, ignoreCase = true) }
+        val hfpHit = runCatching { headsetProxy?.connectedDevices.orEmpty() }.getOrDefault(emptyList())
+            .any { it.address.equals(upper, ignoreCase = true) }
+        val leHit = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { leAudioProxy?.connectedDevices.orEmpty() }.getOrDefault(emptyList())
+                .any { it.address.equals(upper, ignoreCase = true) }
+        } else false
+        val audioHit = runCatching {
+            audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.any { info ->
+                val isBt = info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                if (!isBt) false
+                else {
+                    val addrMatch = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                        runCatching { info.address }.getOrNull()?.equals(upper, ignoreCase = true) == true
+                    val nameMatch = info.productName?.toString()?.trim()?.equals(name.trim(), ignoreCase = true) == true
+                    addrMatch || nameMatch
+                }
+            } ?: false
+        }.getOrDefault(false)
+        return a2dpHit || hfpHit || leHit || audioHit
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun attachLiveDevice(device: BluetoothDevice, profileHint: String? = null) {
         val address = device.address
         val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Wireless Audio"
         val model = detectModel(name, address)
+        val manufacturer = resolveManufacturer(name, model)
         val caps = capabilitiesFor(model)
         val hfpBattery = readHfpBatteryLevel(device)
         val now = System.currentTimeMillis()
+        val current = _session.value
+        val sameDeviceAlreadyConnected =
+            current.address?.equals(address, ignoreCase = true) == true &&
+                current.connectionStatus == ConnectionStatus.CONNECTED
 
-        val batterySnapshot = if (hfpBattery != null) {
-            DeviceBatterySnapshot(
-                combinedHfpPercent = hfpBattery,
-                lastUpdatedMs = now,
-                sourceNote = "Verified via Android Bluetooth HFP ($hfpBattery%)"
-            )
-        } else {
-            DeviceBatterySnapshot(
-                sourceNote = "Connected · Waiting for GATT or BLE Fast Pair battery reading"
+        val batterySnapshot = when {
+            hfpBattery != null -> {
+                val base = if (sameDeviceAlreadyConnected) current.battery else DeviceBatterySnapshot()
+                base.copy(
+                    combinedHfpPercent = hfpBattery,
+                    lastUpdatedMs = now,
+                    sourceNote = "Verified via Android Bluetooth HFP ($hfpBattery%)"
+                )
+            }
+            sameDeviceAlreadyConnected && current.battery.hasAnyReading -> current.battery
+            else -> DeviceBatterySnapshot(
+                sourceNote = "Connected · Reading Bluetooth GATT / HFP battery…"
             )
         }
+
+        val effectivePct = batterySnapshot.combinedHfpPercent
+            ?: batterySnapshot.left.percentage
+            ?: batterySnapshot.right.percentage
 
         val visual = when {
-            hfpBattery != null && hfpBattery <= 20 -> DeviceVisualState.LOW_BATTERY
-            hfpBattery != null && hfpBattery >= 99 -> DeviceVisualState.FULLY_CHARGED
+            effectivePct != null && effectivePct <= 20 -> DeviceVisualState.LOW_BATTERY
+            effectivePct != null && effectivePct >= 99 -> DeviceVisualState.FULLY_CHARGED
             else -> DeviceVisualState.BOTH_REMOVED
         }
+
+        val resolvedProfile = profileHint ?: current.activeProfileLabel ?: "Bluetooth Audio"
 
         _session.value = ActiveDeviceSession(
             address = address,
             deviceName = name,
-            manufacturer = model.manufacturer,
+            manufacturer = manufacturer,
             model = model,
             capabilities = caps,
             connectionStatus = ConnectionStatus.CONNECTED,
+            activeProfileLabel = resolvedProfile,
+            liveRssiDbm = if (sameDeviceAlreadyConnected) current.liveRssiDbm else null,
+            firmwareVersion = if (sameDeviceAlreadyConnected) current.firmwareVersion else null,
             battery = batterySnapshot,
             visualState = visual,
-            telemetrySource = if (hfpBattery != null) TelemetrySource.HARDWARE_VERIFIED else TelemetrySource.ESTIMATED_STATE
+            telemetrySource = if (batterySnapshot.hasAnyReading) TelemetrySource.HARDWARE_VERIFIED else TelemetrySource.ESTIMATED_STATE,
+            activeAncMode = if (sameDeviceAlreadyConnected) current.activeAncMode else AncMode.OFF,
+            ancIntensity = if (sameDeviceAlreadyConnected) current.ancIntensity else AncIntensity.MODERATE,
+            ancStatusNote = if (sameDeviceAlreadyConnected) current.ancStatusNote else null,
+            gattVendorChannelAvailable = if (sameDeviceAlreadyConnected) current.gattVendorChannelAvailable else false
         )
 
-        connectGatt(device)
+        if (!sameDeviceAlreadyConnected || activeGatt == null || !gattConnected) {
+            connectGatt(device, autoConnect = false)
+        }
 
-        scope.launch {
-            val loc = locationProvider.captureCurrentPhoneLocation()
-            val existing = repository.getSavedDevice(address)
-            repository.upsertDevice(
-                SavedDeviceEntity(
-                    address = address,
-                    name = name,
-                    manufacturer = model.manufacturer,
-                    modelType = model.id,
-                    firmwareVersion = existing?.firmwareVersion,
-                    lastConnectedAt = now,
-                    lastLeftBattery = existing?.lastLeftBattery,
-                    lastRightBattery = existing?.lastRightBattery,
-                    lastCaseBattery = existing?.lastCaseBattery,
-                    lastLatitude = loc?.latitude ?: existing?.lastLatitude,
-                    lastLongitude = loc?.longitude ?: existing?.lastLongitude,
-                    lastLocationAccuracyMeters = loc?.accuracyMeters ?: existing?.lastLocationAccuracyMeters,
-                    lastLocationTimestamp = loc?.timestampMs ?: existing?.lastLocationTimestamp
+        if (!sameDeviceAlreadyConnected) {
+            scope.launch {
+                val loc = locationProvider.captureCurrentPhoneLocation()
+                val existing = repository.getSavedDevice(address)
+                repository.upsertDevice(
+                    SavedDeviceEntity(
+                        address = address,
+                        name = name,
+                        manufacturer = manufacturer,
+                        modelType = model.id,
+                        firmwareVersion = existing?.firmwareVersion,
+                        lastConnectedAt = now,
+                        lastLeftBattery = existing?.lastLeftBattery,
+                        lastRightBattery = existing?.lastRightBattery,
+                        lastCaseBattery = existing?.lastCaseBattery,
+                        lastLatitude = loc?.latitude ?: existing?.lastLatitude,
+                        lastLongitude = loc?.longitude ?: existing?.lastLongitude,
+                        lastLocationAccuracyMeters = loc?.accuracyMeters ?: existing?.lastLocationAccuracyMeters,
+                        lastLocationTimestamp = loc?.timestampMs ?: existing?.lastLocationTimestamp
+                    )
                 )
-            )
-            repository.logActivity(
-                deviceAddress = address,
-                deviceName = name,
-                eventType = "CONNECTED",
-                title = "Connected to $name",
-                detail = hfpBattery?.let { "Live HFP battery: $it%" } ?: "Active Bluetooth link established"
-            )
-            if (hfpBattery != null && hfpBattery <= 20) {
-                val settings = preferences.settingsFlow.first()
-                if (settings.notificationsEnabled) {
-                    BazzNotificationHelper.notifyLowBattery(context, name, hfpBattery)
+                repository.logActivity(
+                    deviceAddress = address,
+                    deviceName = name,
+                    eventType = "CONNECTED",
+                    title = "Connected to $name",
+                    detail = buildString {
+                        append(resolvedProfile)
+                        if (hfpBattery != null) append(" · Battery $hfpBattery%")
+                    }
+                )
+                if (hfpBattery != null && hfpBattery <= 20) {
+                    val settings = preferences.settingsFlow.first()
+                    if (settings.notificationsEnabled) {
+                        BazzNotificationHelper.notifyLowBattery(context, name, hfpBattery)
+                    }
                 }
-            }
-            val settings = preferences.settingsFlow.first()
-            if (settings.backgroundMonitoringEnabled) {
-                BazzMonitorService.start(context, "Connected · $name")
+                val settings = preferences.settingsFlow.first()
+                if (settings.backgroundMonitoringEnabled) {
+                    BazzMonitorService.start(context, "Connected · $name")
+                }
             }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun connectGatt(device: BluetoothDevice) {
+    private fun applyLiveOsBatteryUpdate(device: BluetoothDevice, level: Int) {
+        val current = _session.value
+        val matchesActive = current.address?.equals(device.address, ignoreCase = true) == true
+        if (!matchesActive && current.connectionStatus != ConnectionStatus.CONNECTED) {
+            attachLiveDevice(device, profileHint = "Bluetooth Audio")
+        }
+        if (_session.value.address?.equals(device.address, ignoreCase = true) == true) {
+            val now = System.currentTimeMillis()
+            _session.value = _session.value.copy(
+                battery = _session.value.battery.copy(
+                    combinedHfpPercent = level,
+                    lastUpdatedMs = now,
+                    sourceNote = "Verified via Android OS Bluetooth Battery ($level%)"
+                ),
+                telemetrySource = TelemetrySource.HARDWARE_VERIFIED
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectGatt(device: BluetoothDevice, autoConnect: Boolean) {
         if (!PermissionManager.hasBluetoothConnect(context)) return
         runCatching { activeGatt?.close() }
+        gattConnected = false
         vendorWriteCharacteristic = null
 
+        val callback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    gattConnected = true
+                    if (_session.value.address?.equals(gatt.device.address, ignoreCase = true) == true &&
+                        _session.value.connectionStatus == ConnectionStatus.CONNECTING
+                    ) {
+                        _session.value = _session.value.copy(
+                            connectionStatus = ConnectionStatus.CONNECTED,
+                            activeProfileLabel = "BLE GATT"
+                        )
+                    }
+                    runCatching { gatt.discoverServices() }
+                    runCatching { gatt.readRemoteRssi() }
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    gattConnected = false
+                    vendorWriteCharacteristic = null
+                    _session.value = _session.value.copy(
+                        gattVendorChannelAvailable = false,
+                        liveRssiDbm = null
+                    )
+                }
+            }
+
+            override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) return
+                val addr = gatt.device?.address ?: return
+                val devName = runCatching { gatt.device?.name }.getOrNull()
+                    ?.takeIf { it.isNotBlank() } ?: _session.value.deviceName
+                if (_session.value.address?.equals(addr, ignoreCase = true) == true) {
+                    _session.value = _session.value.copy(liveRssiDbm = rssi)
+                }
+                onLiveGattRssi?.invoke(addr, devName, rssi)
+            }
+
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) return
+
+                val batteryChar = gatt.getService(OnePlusProtocol.BATTERY_SERVICE_UUID)
+                    ?.getCharacteristic(OnePlusProtocol.BATTERY_LEVEL_CHAR_UUID)
+                if (batteryChar != null) {
+                    runCatching { gatt.readCharacteristic(batteryChar) }
+                }
+
+                val fwChar = gatt.getService(OnePlusProtocol.DEVICE_INFO_SERVICE_UUID)
+                    ?.getCharacteristic(OnePlusProtocol.FIRMWARE_REV_CHAR_UUID)
+                if (fwChar != null && batteryChar == null) {
+                    runCatching { gatt.readCharacteristic(fwChar) }
+                }
+
+                val vendorChar = gatt.getService(OppoProtocol.VENDOR_CONTROL_SERVICE_UUID)
+                    ?.getCharacteristic(OppoProtocol.VENDOR_CONTROL_WRITE_UUID)
+                vendorWriteCharacteristic = vendorChar
+                _session.value = _session.value.copy(gattVendorChannelAvailable = vendorChar != null)
+            }
+
+            @Deprecated("Deprecated in API 33")
+            override fun onCharacteristicRead(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int
+            ) {
+                if (status != BluetoothGatt.GATT_SUCCESS) return
+                @Suppress("DEPRECATION")
+                val bytes = characteristic.value ?: return
+                handleGattRead(characteristic.uuid, bytes, gatt)
+            }
+
+            override fun onCharacteristicRead(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                value: ByteArray,
+                status: Int
+            ) {
+                if (status != BluetoothGatt.GATT_SUCCESS) return
+                handleGattRead(characteristic.uuid, value, gatt)
+            }
+        }
+
         activeGatt = runCatching {
-            device.connectGatt(context, false, object : BluetoothGattCallback() {
-                override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                    if (newState == BluetoothProfile.STATE_CONNECTED) {
-                        runCatching { gatt.discoverServices() }
-                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                        vendorWriteCharacteristic = null
-                        _session.value = _session.value.copy(gattVendorChannelAvailable = false)
-                    }
-                }
-
-                override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                    if (status != BluetoothGatt.GATT_SUCCESS) return
-
-                    // Check standard Battery Service 0x180F -> 0x2A19
-                    val batteryChar = gatt.getService(OnePlusProtocol.BATTERY_SERVICE_UUID)
-                        ?.getCharacteristic(OnePlusProtocol.BATTERY_LEVEL_CHAR_UUID)
-                    if (batteryChar != null) {
-                        runCatching { gatt.readCharacteristic(batteryChar) }
-                    }
-
-                    // Check standard Device Info Service 0x180A -> Firmware 0x2A26
-                    val fwChar = gatt.getService(OnePlusProtocol.DEVICE_INFO_SERVICE_UUID)
-                        ?.getCharacteristic(OnePlusProtocol.FIRMWARE_REV_CHAR_UUID)
-                    if (fwChar != null && batteryChar == null) {
-                        runCatching { gatt.readCharacteristic(fwChar) }
-                    }
-
-                    // Check vendor GATT control channel for OPPO / Oplus
-                    val vendorChar = gatt.getService(OppoProtocol.VENDOR_CONTROL_SERVICE_UUID)
-                        ?.getCharacteristic(OppoProtocol.VENDOR_CONTROL_WRITE_UUID)
-                    vendorWriteCharacteristic = vendorChar
-                    _session.value = _session.value.copy(gattVendorChannelAvailable = vendorChar != null)
-                }
-
-                @Deprecated("Deprecated in API 33")
-                override fun onCharacteristicRead(
-                    gatt: BluetoothGatt,
-                    characteristic: BluetoothGattCharacteristic,
-                    status: Int
-                ) {
-                    if (status != BluetoothGatt.GATT_SUCCESS) return
-                    @Suppress("DEPRECATION")
-                    val bytes = characteristic.value ?: return
-                    handleGattRead(characteristic.uuid, bytes, gatt)
-                }
-
-                override fun onCharacteristicRead(
-                    gatt: BluetoothGatt,
-                    characteristic: BluetoothGattCharacteristic,
-                    value: ByteArray,
-                    status: Int
-                ) {
-                    if (status != BluetoothGatt.GATT_SUCCESS) return
-                    handleGattRead(characteristic.uuid, value, gatt)
-                }
-            })
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                device.connectGatt(context, autoConnect, callback, BluetoothDevice.TRANSPORT_LE)
+            } else {
+                device.connectGatt(context, autoConnect, callback)
+            }
         }.getOrNull()
     }
 
@@ -343,7 +702,6 @@ class DeviceManager(
                         telemetrySource = TelemetrySource.HARDWARE_VERIFIED
                     )
                 }
-                // Chain read firmware revision if present
                 val fwChar = gatt.getService(OnePlusProtocol.DEVICE_INFO_SERVICE_UUID)
                     ?.getCharacteristic(OnePlusProtocol.FIRMWARE_REV_CHAR_UUID)
                 if (fwChar != null) {
@@ -359,10 +717,6 @@ class DeviceManager(
         }
     }
 
-    /**
-     * Ingests real BLE Fast Pair (0xFE2C) & vendor advertisements captured by [com.example.locator.BleRadar].
-     * Only updates fields actually present in the hardware advertisement packet.
-     */
     fun onBleAdvertisementTelemetry(
         address: String,
         name: String?,
@@ -499,17 +853,14 @@ class DeviceManager(
             BluetoothEventBus.events.collect { event ->
                 when (event) {
                     is BluetoothSystemEvent.AdapterStateChanged -> {
-                        if (!event.enabled) {
-                            _session.value = _session.value.copy(
-                                connectionStatus = ConnectionStatus.BLUETOOTH_OFF,
-                                visualState = DeviceVisualState.DISCONNECTED
-                            )
-                        } else {
+                        if (!event.enabled) handleBluetoothTurnedOff()
+                        else {
+                            ensureProfileProxies()
                             refreshConnectedAudioDevices()
                         }
                     }
                     is BluetoothSystemEvent.AclConnected -> {
-                        connectToDeviceAddress(event.address, event.name)
+                        refreshConnectedAudioDevices()
                     }
                     is BluetoothSystemEvent.AclDisconnected -> {
                         handleUnexpectedDisconnect(event.address, event.name)
@@ -519,16 +870,33 @@ class DeviceManager(
         }
     }
 
+    private fun handleBluetoothTurnedOff() {
+        gattConnected = false
+        runCatching { activeGatt?.close() }
+        activeGatt = null
+        vendorWriteCharacteristic = null
+        onConnectedAddressesChanged?.invoke(emptySet())
+        _session.value = _session.value.copy(
+            connectionStatus = ConnectionStatus.BLUETOOTH_OFF,
+            activeProfileLabel = null,
+            liveRssiDbm = null,
+            visualState = DeviceVisualState.DISCONNECTED
+        )
+    }
+
     private fun handleUnexpectedDisconnect(address: String, name: String?) {
         val current = _session.value
-        if (current.address != null && current.address != address) return
+        if (current.address != null && !current.address.equals(address, ignoreCase = true)) return
 
         val label = name ?: current.deviceName
         _session.value = current.copy(
             connectionStatus = ConnectionStatus.DISCONNECTED,
+            activeProfileLabel = null,
+            liveRssiDbm = null,
             visualState = DeviceVisualState.DISCONNECTED,
             gattVendorChannelAvailable = false
         )
+        gattConnected = false
         runCatching { activeGatt?.close() }
         activeGatt = null
         vendorWriteCharacteristic = null
@@ -574,6 +942,51 @@ class DeviceManager(
         return SupportedDeviceModel.GENERIC_WIRELESS
     }
 
+    private fun resolveManufacturer(name: String, model: SupportedDeviceModel): String {
+        if (model != SupportedDeviceModel.GENERIC_WIRELESS) return model.manufacturer
+        val low = name.lowercase()
+        return when {
+            low.contains("oneplus") -> "OnePlus"
+            low.contains("oppo") || low.contains("enco") -> "OPPO"
+            low.contains("airpods") || low.contains("beats") -> "Apple"
+            low.contains("galaxy") || low.contains("samsung") -> "Samsung"
+            low.contains("sony") || low.contains("wf-") || low.contains("wh-") -> "Sony"
+            low.contains("boat") || low.contains("airdopes") || low.contains("rockerz") -> "boAt"
+            low.contains("nothing") || low.contains("cmf") -> "Nothing"
+            low.contains("realme") -> "realme"
+            low.contains("jbl") -> "JBL"
+            low.contains("bose") -> "Bose"
+            low.contains("pixel buds") -> "Google"
+            else -> "Bluetooth Audio"
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isLikelyAudioOrSupported(device: BluetoothDevice): Boolean {
+        val name = runCatching { device.name }.getOrNull()
+        if (detectModel(name, device.address) != SupportedDeviceModel.GENERIC_WIRELESS) return true
+        if (DeviceDiscovery.isLikelyAudioBluetoothDevice(device)) return true
+        val low = name?.lowercase().orEmpty()
+        return listOf("buds", "pods", "enco", "ear", "head", "audio", "beat", "airdopes", "rockerz", "tws", "anc", "pro", "neckband", "speaker")
+            .any { low.contains(it) }
+    }
+
+    private fun profileLabelForAction(action: String?): String = when (action) {
+        BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> "A2DP"
+        BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> "HFP"
+        ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED -> "LE Audio"
+        else -> "Bluetooth Audio"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractBluetoothDevice(intent: Intent): BluetoothDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        }
+    }
+
     private fun readHfpBatteryLevel(device: BluetoothDevice): Int? {
         return runCatching {
             val method = device.javaClass.getMethod("getBatteryLevel")
@@ -590,7 +1003,16 @@ class DeviceManager(
     }
 
     fun release() {
+        runCatching { context.unregisterReceiver(dynamicBluetoothReceiver) }
         runCatching { activeGatt?.close() }
         activeGatt = null
+        gattConnected = false
+    }
+
+    companion object {
+        private const val ACTION_BATTERY_LEVEL_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
+        private const val EXTRA_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL"
+        private const val ACTION_LE_AUDIO_CONNECTION_STATE_CHANGED =
+            "android.bluetooth.action.LE_AUDIO_CONNECTION_STATE_CHANGED"
     }
 }

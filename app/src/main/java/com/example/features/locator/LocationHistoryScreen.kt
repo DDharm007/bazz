@@ -2,6 +2,7 @@ package com.example.features.locator
 
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -22,6 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.GpsOff
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material3.Button
@@ -33,6 +36,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -42,32 +47,40 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.database.SavedDeviceEntity
 import com.example.core.permissions.PermissionManager
 import com.example.core.permissions.PermissionSnapshot
 import com.example.deviceengine.ActiveDeviceSession
+import com.example.locator.LastKnownLocationProvider
+import com.example.locator.PhoneLocationPoint
+import com.example.locator.ProximityEngine
 import com.example.ui.components.BazzCard
 import com.example.ui.components.HonestyNoticeCard
 import com.example.ui.components.formatRelativeTimestamp
-import com.example.ui.theme.DeepOcean
-import com.example.ui.theme.IceBlue
-import com.example.ui.theme.LightBlue
-import com.example.ui.theme.MutedBlue
-import com.example.ui.theme.OceanBlue
+import com.example.ui.theme.AppleBlue
+import com.example.ui.theme.AppleGreen
+import com.example.ui.theme.AppleOrange
+import com.example.ui.theme.DarkCardSurface
+import com.example.ui.theme.MutedGray
+import com.example.ui.theme.OledBlack
 import com.example.ui.theme.PureWhite
-import com.example.ui.theme.SecondaryBlue
-import com.example.ui.theme.SubtleBorderBlue
-import com.example.ui.theme.SuccessGreen
+import com.example.ui.theme.DarkHairline
 
 @Composable
 fun LocationHistoryScreen(
     session: ActiveDeviceSession,
     savedDevices: List<SavedDeviceEntity>,
+    livePhoneLocation: PhoneLocationPoint?,
+    locationServiceEnabled: Boolean,
     permissions: PermissionSnapshot,
     onRefreshPermissions: () -> Unit,
+    onStartLiveLocation: () -> Unit,
+    onStopLiveLocation: () -> Unit,
     onCaptureNow: () -> Unit,
+    onOpenPrecisionArrow: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -75,14 +88,38 @@ fun LocationHistoryScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         onRefreshPermissions()
+        onStartLiveLocation()
         onCaptureNow()
     }
 
     val matchingDevice = savedDevices.firstOrNull {
-        (session.address != null && it.address == session.address) || it.name == session.deviceName
+        (session.address != null && it.address.equals(session.address, ignoreCase = true)) ||
+            it.name.equals(session.deviceName, ignoreCase = true)
     } ?: savedDevices.firstOrNull { it.lastLatitude != null }
 
     val hasCoords = matchingDevice?.lastLatitude != null && matchingDevice.lastLongitude != null
+
+    // Automatically start live GPS fix and record initial spot if missing
+    LaunchedEffect(permissions.locationGranted) {
+        if (permissions.locationGranted) {
+            onStartLiveLocation()
+            if (!hasCoords) {
+                onCaptureNow()
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { onStopLiveLocation() }
+    }
+
+    val gpsBearing = if (hasCoords && livePhoneLocation != null) {
+        LastKnownLocationProvider.computeBearingToTarget(
+            livePhoneLocation,
+            matchingDevice!!.lastLatitude!!,
+            matchingDevice.lastLongitude!!
+        )
+    } else null
 
     Column(
         modifier = Modifier
@@ -107,17 +144,42 @@ fun LocationHistoryScreen(
             )
         }
 
-        // Styled Ocean Blue Interactive Map Card
+        if (!locationServiceEnabled) {
+            Surface(
+                onClick = {
+                    runCatching { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                },
+                shape = RoundedCornerShape(16.dp),
+                color = AppleOrange.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, AppleOrange.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.GpsOff, contentDescription = null, tint = AppleOrange)
+                    Text(
+                        text = "Device GPS is off. Tap here to enable Location Services.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PureWhite
+                    )
+                }
+            }
+        }
+
+        // Interactive Dark Map Pin Card
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(250.dp),
+                .height(240.dp),
             shape = MaterialTheme.shapes.extraLarge,
-            color = DeepOcean,
-            border = BorderStroke(1.dp, SubtleBorderBlue.copy(alpha = 0.55f))
+            color = DarkCardSurface,
+            border = BorderStroke(1.dp, DarkHairline)
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                OceanMapCanvas(
+                DarkMapPinCanvas(
                     hasPin = hasCoords,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -127,26 +189,62 @@ fun LocationHistoryScreen(
                         .fillMaxWidth()
                         .background(
                             Brush.verticalGradient(
-                                listOf(Color.Transparent, DeepOcean.copy(alpha = 0.92f))
+                                listOf(Color.Transparent, OledBlack.copy(alpha = 0.92f))
                             )
                         )
                         .padding(16.dp)
                 ) {
-                    Text(
-                        text = matchingDevice?.name ?: session.deviceName,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = PureWhite
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = matchingDevice?.name ?: session.deviceName,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = PureWhite
+                        )
+                        if (gpsBearing != null) {
+                            val d = ProximityEngine.formatDistance(gpsBearing.distanceMeters)
+                            Text(
+                                text = "${d.first} ${d.second} away",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = AppleGreen
+                            )
+                        }
+                    }
                     Text(
                         text = if (hasCoords) {
                             "${String.format("%.5f, %.5f", matchingDevice!!.lastLatitude, matchingDevice.lastLongitude)} · ±${matchingDevice.lastLocationAccuracyMeters?.toInt() ?: 0}m · ${formatRelativeTimestamp(matchingDevice.lastLocationTimestamp)}"
+                        } else if (livePhoneLocation != null) {
+                            "Phone GPS ready (±${livePhoneLocation.accuracyMeters.toInt()}m) — tap Update Spot to pin"
                         } else {
-                            "No phone GPS coordinates recorded yet."
+                            "Waiting for phone GPS fix…"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = IceBlue
+                        color = AppleBlue
                     )
                 }
+            }
+        }
+
+        // Guide with Apple Precision Arrow directly toward saved GPS spot
+        if (hasCoords) {
+            Button(
+                onClick = onOpenPrecisionArrow,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("guide_with_arrow_button"),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AppleGreen,
+                    contentColor = PureWhite
+                )
+            ) {
+                Icon(Icons.Rounded.Explore, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.size(8.dp))
+                Text("Guide with Precision Arrow", fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -168,7 +266,7 @@ fun LocationHistoryScreen(
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = PureWhite,
-                    contentColor = OceanBlue
+                    contentColor = OledBlack
                 )
             ) {
                 Icon(Icons.Rounded.MyLocation, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -193,7 +291,7 @@ fun LocationHistoryScreen(
             ) {
                 Icon(Icons.Rounded.Navigation, contentDescription = null, tint = PureWhite, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.size(6.dp))
-                Text("Navigate", color = PureWhite)
+                Text("Maps", color = PureWhite)
             }
         }
 
@@ -213,7 +311,7 @@ fun LocationHistoryScreen(
                         Text(
                             "${String.format("%.5f, %.5f", dev.lastLatitude, dev.lastLongitude)} · Accuracy ±${dev.lastLocationAccuracyMeters?.toInt() ?: 0}m · ${formatRelativeTimestamp(dev.lastLocationTimestamp)}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MutedBlue
+                            color = MutedGray
                         )
                     }
                 }
@@ -225,7 +323,7 @@ fun LocationHistoryScreen(
 }
 
 @Composable
-private fun OceanMapCanvas(
+private fun DarkMapPinCanvas(
     hasPin: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -234,7 +332,7 @@ private fun OceanMapCanvas(
         var x = 0f
         while (x < size.width) {
             drawLine(
-                color = SecondaryBlue.copy(alpha = 0.35f),
+                color = PureWhite.copy(alpha = 0.06f),
                 start = Offset(x, 0f),
                 end = Offset(x, size.height),
                 strokeWidth = 1.dp.toPx()
@@ -244,7 +342,7 @@ private fun OceanMapCanvas(
         var y = 0f
         while (y < size.height) {
             drawLine(
-                color = SecondaryBlue.copy(alpha = 0.35f),
+                color = PureWhite.copy(alpha = 0.06f),
                 start = Offset(0f, y),
                 end = Offset(size.width, y),
                 strokeWidth = 1.dp.toPx()
@@ -252,15 +350,15 @@ private fun OceanMapCanvas(
             y += step
         }
 
-        val center = Offset(size.width * 0.5f, size.height * 0.44f)
+        val center = Offset(size.width * 0.5f, size.height * 0.42f)
         if (hasPin) {
             drawCircle(
-                color = LightBlue.copy(alpha = 0.22f),
+                color = AppleGreen.copy(alpha = 0.18f),
                 radius = 56.dp.toPx(),
                 center = center
             )
             drawCircle(
-                color = IceBlue.copy(alpha = 0.72f),
+                color = AppleGreen.copy(alpha = 0.72f),
                 radius = 56.dp.toPx(),
                 center = center,
                 style = Stroke(width = 1.5.dp.toPx())
@@ -271,13 +369,13 @@ private fun OceanMapCanvas(
                 center = center
             )
             drawCircle(
-                color = SuccessGreen,
+                color = AppleGreen,
                 radius = 6.dp.toPx(),
                 center = center
             )
         } else {
             drawCircle(
-                color = SubtleBorderBlue.copy(alpha = 0.5f),
+                color = PureWhite.copy(alpha = 0.22f),
                 radius = 36.dp.toPx(),
                 center = center,
                 style = Stroke(width = 1.5.dp.toPx())

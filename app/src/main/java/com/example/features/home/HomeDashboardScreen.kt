@@ -125,7 +125,12 @@ fun HomeDashboardScreen(
     var pickerSelected by remember { mutableStateOf("") }
     var pickerCallback by remember { mutableStateOf<(String) -> Unit>({}) }
 
-    val displayName = settings.customDeviceNickname.ifBlank { session.deviceName }
+    val isConnected = session.connectionStatus == ConnectionStatus.CONNECTED
+    val displayName = if (isConnected) {
+        session.deviceName
+    } else {
+        settings.customDeviceNickname.ifBlank { session.deviceName }
+    }
     val leftPressLabel = touchConfig?.leftLongPress?.let {
         runCatching { TouchAction.valueOf(it).label }.getOrNull()
     } ?: if (session.capabilities.supportsAnc) "Listening Mode" else "Voice Assistant"
@@ -165,7 +170,10 @@ fun HomeDashboardScreen(
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 8.dp)
+                    .clickable { onOpenDiscovery() }
             ) {
                 Text(
                     text = displayName,
@@ -173,10 +181,19 @@ fun HomeDashboardScreen(
                     color = MaterialTheme.colorScheme.onBackground,
                     maxLines = 1
                 )
+                val statusDetail = when (session.connectionStatus) {
+                    ConnectionStatus.CONNECTED -> buildString {
+                        append("Connected")
+                        session.activeProfileLabel?.let { append(" · $it") }
+                        session.liveRssiDbm?.let { append(" · ${it} dBm") }
+                    }
+                    else -> session.connectionStatus.label
+                }
                 Text(
-                    text = session.connectionStatus.label,
+                    text = statusDetail,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (session.connectionStatus == ConnectionStatus.CONNECTED) AppleGreen else MutedGray
+                    color = if (session.connectionStatus == ConnectionStatus.CONNECTED) AppleGreen else MutedGray,
+                    maxLines = 1
                 )
             }
 

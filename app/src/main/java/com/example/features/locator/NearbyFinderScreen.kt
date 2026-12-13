@@ -1,9 +1,21 @@
 package com.example.features.locator
 
+import android.content.Intent
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,20 +29,27 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Radar
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.GpsOff
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -38,196 +57,650 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.audio.LocateAudioTarget
+import com.example.core.database.SavedDeviceEntity
+import com.example.core.permissions.PermissionManager
+import com.example.core.permissions.PermissionSnapshot
 import com.example.deviceengine.ActiveDeviceSession
 import com.example.locator.BleRadarState
 import com.example.locator.CompassHeadingState
+import com.example.locator.LastKnownLocationProvider
+import com.example.locator.PhoneLocationPoint
 import com.example.locator.ProximityEngine
 import com.example.locator.ProximityZone
-import com.example.ui.components.HonestyNoticeCard
-import com.example.ui.theme.DeepOcean
-import com.example.ui.theme.IceBlue
-import com.example.ui.theme.MidnightOcean
-import com.example.ui.theme.MutedBlue
-import com.example.ui.theme.OceanBlue
 import com.example.ui.theme.PureWhite
-import com.example.ui.theme.SubtleBorderBlue
-import com.example.ui.theme.SuccessGreen
-import com.example.ui.theme.WarningOrange
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+private val PrecisionCharcoalTop = Color(0xFF141518)
+private val PrecisionCharcoalBottom = Color(0xFF050507)
+private val PrecisionLockedTop = Color(0xFF142E1D)
+private val PrecisionLockedBottom = Color(0xFF0A1A10)
+private val PrecisionGreenTop = Color(0xFF2ED14B)
+private val PrecisionGreenBottom = Color(0xFF159C32)
+private val PrecisionHereTop = Color(0xFF34D859)
+private val PrecisionHereBottom = Color(0xFF1EB43E)
 
 /**
- * Full-screen Deep Ocean Blue Nearby Finder guided by live BLE RSSI + Accelerometer/Magnetometer
- * compass orientation sweep. Explicitly never claims UWB or true directional AoA tracking.
+ * Apple Find My-inspired Precision Finding full-screen experience.
+ * Fuses real-time connected Bluetooth GATT RSSI (`readRemoteRssi`) + BLE scan RSSI +
+ * 36-sector Rotation-Vector Compass gradient (when in Bluetooth range) OR real-time
+ * High-Accuracy GPS bearing to the earbuds' saved location (when out of Bluetooth range).
  */
 @Composable
 fun NearbyFinderScreen(
     session: ActiveDeviceSession,
+    savedDevices: List<SavedDeviceEntity>,
     radarState: BleRadarState,
     compassState: CompassHeadingState,
+    livePhoneLocation: PhoneLocationPoint?,
+    locationServiceEnabled: Boolean,
+    activeLocateAudio: LocateAudioTarget,
+    permissions: PermissionSnapshot,
+    onRefreshPermissions: () -> Unit,
     onStartRadar: () -> Unit,
     onStopRadar: () -> Unit,
+    onResetSweep: () -> Unit,
+    onToggleLocateAudio: (LocateAudioTarget) -> Unit,
+    onAlignmentHaptic: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
-    LaunchedEffect(Unit) {
+    val context = LocalContext.current
+    var useFeet by remember { mutableStateOf(false) }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        onRefreshPermissions()
         onStartRadar()
     }
+
+    LaunchedEffect(Unit) {
+        val missing = buildList {
+            if (!permissions.allBluetoothGranted) addAll(PermissionManager.requiredBluetoothPermissions())
+            if (!permissions.locationGranted) addAll(PermissionManager.requiredLocationPermissions())
+        }.distinct()
+        if (missing.isEmpty()) {
+            onStartRadar()
+        } else {
+            permLauncher.launch(missing.toTypedArray())
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose { onStopRadar() }
     }
 
-    val active = radarState.activeReading
-    val zone = active?.zone ?: ProximityZone.SIGNAL_LOST
-    val strength = ProximityEngine.normalizedSignalMeter(active?.filteredRssi)
-    val animatedStrength by animateFloatAsState(
-        targetValue = strength,
-        animationSpec = spring(dampingRatio = 0.75f),
-        label = "signalStrength"
-    )
-    val relativeBestAngle = compassState.strongestSignalHeading?.let { best ->
-        ((best - compassState.azimuthDegrees + 540f) % 360f) - 180f
-    } ?: 0f
+    val activeReading = radarState.activeReading
+    val hasLiveBtSignal = activeReading != null && activeReading.zone != ProximityZone.SIGNAL_LOST
 
-    val accent = when (zone) {
-        ProximityZone.VERY_CLOSE -> SuccessGreen
-        ProximityZone.NEARBY -> IceBlue
-        ProximityZone.GETTING_FARTHER -> WarningOrange
-        else -> MutedBlue
+    // Check if we have a saved GPS spot for this device (used when out of Bluetooth range or for GPS guidance)
+    val matchingSaved = remember(savedDevices, session.address, session.deviceName) {
+        savedDevices.firstOrNull {
+            (session.address != null && it.address.equals(session.address, ignoreCase = true)) ||
+                it.name.equals(session.deviceName, ignoreCase = true)
+        } ?: savedDevices.firstOrNull { it.lastLatitude != null && it.lastLongitude != null }
     }
 
-    Column(
+    val gpsTarget = remember(livePhoneLocation, matchingSaved) {
+        val from = livePhoneLocation ?: return@remember null
+        val lat = matchingSaved?.lastLatitude ?: return@remember null
+        val lng = matchingSaved.lastLongitude ?: return@remember null
+        LastKnownLocationProvider.computeBearingToTarget(from, lat, lng)
+    }
+
+    // Decide primary guidance mode: Live Bluetooth Signal when in range, else Live GPS Bearing when saved spot exists
+    val usingBluetoothMode = hasLiveBtSignal
+    val usingGpsMode = !hasLiveBtSignal && gpsTarget != null
+
+    val targetHeadingDegrees: Float? = when {
+        usingBluetoothMode -> compassState.strongestSignalHeading
+        usingGpsMode -> gpsTarget?.bearingDegrees
+        else -> null
+    }
+
+    val hasArrowDirection = targetHeadingDegrees != null && compassState.sensorsAvailable
+
+    val rawRelativeAngle = if (targetHeadingDegrees != null) {
+        ((targetHeadingDegrees - compassState.azimuthDegrees + 540f) % 360f) - 180f
+    } else {
+        0f
+    }
+
+    // Continuous unwrapped angle so the arrow ALWAYS takes the shortest smooth arc across ±180°
+    var unwrappedAngle by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(rawRelativeAngle, hasArrowDirection) {
+        if (hasArrowDirection) {
+            val currentMod = ((unwrappedAngle % 360f) + 540f) % 360f - 180f
+            val delta = ((rawRelativeAngle - currentMod + 540f) % 360f) - 180f
+            unwrappedAngle += delta
+        }
+    }
+
+    val smoothArrowAngle by animateFloatAsState(
+        targetValue = unwrappedAngle,
+        animationSpec = spring(dampingRatio = 0.70f, stiffness = 210f),
+        label = "precisionArrowAngle"
+    )
+
+    val distanceMeters: Float? = when {
+        usingBluetoothMode -> activeReading?.estimatedDistanceMeters
+        usingGpsMode -> gpsTarget?.distanceMeters
+        else -> null
+    }
+
+    val isHere = (usingBluetoothMode && activeReading?.zone == ProximityZone.VERY_CLOSE) ||
+        (distanceMeters != null && distanceMeters <= 0.65f)
+    val isAligned = hasArrowDirection && abs(rawRelativeAngle) <= 18f
+    val isGettingClose = (usingBluetoothMode && (activeReading?.zone == ProximityZone.NEARBY || activeReading?.zone == ProximityZone.VERY_CLOSE)) ||
+        (usingGpsMode && (gpsTarget?.distanceMeters ?: 999f) <= 15f)
+
+    // Apple-style crisp tactile haptics when pointing directly at earbuds or arriving
+    var wasAligned by remember { mutableStateOf(false) }
+    var wasHere by remember { mutableStateOf(false) }
+    LaunchedEffect(isAligned, isHere) {
+        if (isHere && !wasHere) {
+            onAlignmentHaptic(true)
+        } else if (isAligned && !wasAligned && hasArrowDirection) {
+            onAlignmentHaptic(false)
+        }
+        wasAligned = isAligned
+        wasHere = isHere
+    }
+
+    // Full-screen color shift into Apple Precision Green when aligned or right next to earbuds!
+    val targetTopBg = when {
+        isHere -> PrecisionHereTop
+        isAligned && (usingBluetoothMode || usingGpsMode) -> PrecisionGreenTop
+        isGettingClose -> PrecisionLockedTop
+        else -> PrecisionCharcoalTop
+    }
+    val targetBottomBg = when {
+        isHere -> PrecisionHereBottom
+        isAligned && (usingBluetoothMode || usingGpsMode) -> PrecisionGreenBottom
+        isGettingClose -> PrecisionLockedBottom
+        else -> PrecisionCharcoalBottom
+    }
+
+    val animatedTopBg by animateColorAsState(targetTopBg, tween(600), label = "bgTop")
+    val animatedBottomBg by animateColorAsState(targetBottomBg, tween(600), label = "bgBottom")
+
+    val signalStrength = ProximityEngine.normalizedSignalMeter(activeReading?.filteredRssi)
+    val animatedStrength by animateFloatAsState(
+        targetValue = if (usingGpsMode) {
+            (1f - ((gpsTarget?.distanceMeters ?: 50f) / 60f)).coerceIn(0.18f, 0.95f)
+        } else {
+            signalStrength
+        },
+        animationSpec = spring(dampingRatio = 0.78f),
+        label = "strength"
+    )
+
+    val formattedDistance = distanceMeters?.let { ProximityEngine.formatDistance(it, useFeet) }
+    val directionLabel = when {
+        isHere -> "here"
+        hasArrowDirection -> ProximityEngine.directionalPhrase(rawRelativeAngle, distanceMeters)
+        usingBluetoothMode -> "move slowly to lock direction"
+        !locationServiceEnabled && !usingBluetoothMode -> "turn on GPS or move closer"
+        else -> "searching for signal…"
+    }
+
+    val isSoundPlaying = activeLocateAudio != LocateAudioTarget.NONE
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(DeepOcean, MidnightOcean)))
+            .background(Brush.verticalGradient(listOf(animatedTopBg, animatedBottomBg)))
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = 24.dp, vertical = 14.dp)
-            .testTag("nearby_finder_screen"),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .testTag("nearby_finder_screen")
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            IconButton(onClick = onBack, modifier = Modifier.testTag("nearby_back_button")) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Back",
-                    tint = PureWhite
-                )
-            }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Nearby Finder", style = MaterialTheme.typography.titleMedium, color = PureWhite)
-                Text(session.deviceName, style = MaterialTheme.typography.labelSmall, color = MutedBlue)
-            }
-            Spacer(modifier = Modifier.size(48.dp))
-        }
+            // TOP HEADER (Apple Precision Finding style: FINDING / Device Name + Unit toggle & Reset)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "FINDING",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.6.sp
+                        ),
+                        color = PureWhite.copy(alpha = 0.72f)
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = session.deviceName,
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        color = PureWhite,
+                        maxLines = 1
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    // Live Telemetry Source Pill
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.Black.copy(alpha = 0.24f)
+                    ) {
+                        Text(
+                            text = when {
+                                usingBluetoothMode -> "${activeReading!!.sourceLabel} · ${activeReading.filteredRssi.toInt()} dBm"
+                                usingGpsMode -> "Live GPS Bearing · ±${gpsTarget!!.phoneAccuracyMeters.toInt()}m"
+                                else -> "Scanning Bluetooth & GPS…"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PureWhite.copy(alpha = 0.90f),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
 
-        Spacer(modifier = Modifier.weight(0.5f))
-
-        // Central animated directional sweep & compass gauge
-        Box(
-            modifier = Modifier.size(260.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val center = Offset(size.width / 2f, size.height / 2f)
-                val radius = size.minDimension * 0.44f
-
-                drawCircle(
-                    color = SubtleBorderBlue.copy(alpha = 0.45f),
-                    radius = radius,
-                    center = center,
-                    style = Stroke(width = 3.dp.toPx())
-                )
-
-                // Signal strength progress arc
-                drawArc(
-                    color = accent,
-                    startAngle = -90f,
-                    sweepAngle = 360f * animatedStrength,
-                    useCenter = false,
-                    topLeft = Offset(center.x - radius, center.y - radius),
-                    size = androidx.compose.ui.geometry.Size(radius * 2f, radius * 2f),
-                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-                )
-
-                // Strongest-observed sweep pointer (only drawn when a real BLE peak was sampled)
-                if (compassState.strongestSignalHeading != null && active != null) {
-                    rotate(degrees = relativeBestAngle, pivot = center) {
-                        val arrowPath = Path().apply {
-                            moveTo(center.x, center.y - radius * 0.68f)
-                            lineTo(center.x - 18.dp.toPx(), center.y - radius * 0.30f)
-                            lineTo(center.x + 18.dp.toPx(), center.y - radius * 0.30f)
-                            close()
-                        }
-                        drawPath(arrowPath, color = PureWhite)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        onClick = { useFeet = !useFeet },
+                        shape = RoundedCornerShape(50),
+                        color = Color.Black.copy(alpha = 0.28f),
+                        modifier = Modifier.testTag("precision_unit_toggle")
+                    ) {
+                        Text(
+                            text = if (useFeet) "ft" else "m",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = PureWhite,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onResetSweep,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .background(Color.Black.copy(alpha = 0.28f), CircleShape)
+                            .testTag("precision_reset_sweep")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Recalibrate Sweep",
+                            tint = PureWhite,
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
                 }
             }
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = zone.label,
-                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                    color = PureWhite,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = active?.let { "${it.filteredRssi.toInt()} dBm" } ?: "Searching…",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = accent
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = if (compassState.sensorsAvailable) {
-                        "Heading ${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection}"
-                    } else {
-                        "Compass sensors unavailable"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MutedBlue
+            Spacer(modifier = Modifier.weight(0.55f))
+
+            // CENTER HERO: EXACT APPLE PRECISION FINDING ARROW CANVAS
+            Box(
+                modifier = Modifier
+                    .size(300.dp)
+                    .testTag("precision_arrow_canvas"),
+                contentAlignment = Alignment.Center
+            ) {
+                ApplePrecisionArrowCanvas(
+                    hasArrow = hasArrowDirection,
+                    isHere = isHere,
+                    isAligned = isAligned,
+                    arrowAngleDeg = smoothArrowAngle,
+                    signalStrength = animatedStrength,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
+
+            Spacer(modifier = Modifier.weight(0.45f))
+
+            // GPS / Permission quick action pill if system Location is off
+            if (!locationServiceEnabled && !usingBluetoothMode) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color.Black.copy(alpha = 0.35f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp)
+                        .clickable {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.GpsOff, contentDescription = null, tint = PureWhite)
+                        Text(
+                            text = "Location (GPS) is off. Tap to enable Location for BLE & GPS finding.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PureWhite
+                        )
+                    }
+                }
+            }
+
+            // BOTTOM-LEFT DISTANCE & DIRECTION TYPOGRAPHY (Apple Precision Finding HUD)
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.Start
+            ) {
+                if (formattedDistance != null) {
+                    Row(
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = formattedDistance.first,
+                            fontSize = 56.sp,
+                            lineHeight = 58.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = PureWhite,
+                            modifier = Modifier.testTag("precision_distance_value")
+                        )
+                        Text(
+                            text = formattedDistance.second,
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = PureWhite.copy(alpha = 0.85f),
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = if (isHere) "Nearby" else "Searching…",
+                        fontSize = 40.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = PureWhite
+                    )
+                }
+
+                Text(
+                    text = directionLabel,
+                    fontSize = 28.sp,
+                    lineHeight = 32.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PureWhite.copy(alpha = 0.90f),
+                    modifier = Modifier.testTag("precision_direction_label")
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Text(
+                    text = buildString {
+                        if (compassState.sensorsAvailable) {
+                            append("Compass ${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection}")
+                        }
+                        if (usingBluetoothMode) {
+                            append(" · Sweep ${compassState.sweepCoveragePercent}% · Est. from Bluetooth RSSI")
+                        } else if (usingGpsMode) {
+                            append(" · Guided by live phone GPS to saved location")
+                        } else {
+                            append(" · Turn slowly 360° while walking")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PureWhite.copy(alpha = 0.70f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(26.dp))
+
+            // BOTTOM CIRCULAR ACTION BUTTONS (Close X on left, Play Sound on right — iconic Apple layout)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    onClick = onBack,
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.34f),
+                    modifier = Modifier
+                        .size(64.dp)
+                        .testTag("nearby_back_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close Precision Finder",
+                            tint = PureWhite,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                }
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = if (isSoundPlaying) "Playing Chirp…" else "Tap to Ring",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PureWhite.copy(alpha = 0.78f)
+                    )
+                }
+
+                Surface(
+                    onClick = {
+                        val next = if (isSoundPlaying) LocateAudioTarget.NONE else LocateAudioTarget.BOTH
+                        onToggleLocateAudio(next)
+                    },
+                    shape = CircleShape,
+                    color = if (isSoundPlaying) PureWhite else Color.Black.copy(alpha = 0.34f),
+                    modifier = Modifier
+                        .size(64.dp)
+                        .testTag("precision_play_sound_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isSoundPlaying) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
+                            contentDescription = if (isSoundPlaying) "Stop Sound" else "Play Locate Sound",
+                            tint = if (isSoundPlaying) Color(0xFF159C32) else PureWhite,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ApplePrecisionArrowCanvas(
+    hasArrow: Boolean,
+    isHere: Boolean,
+    isAligned: Boolean,
+    arrowAngleDeg: Float,
+    signalStrength: Float,
+    modifier: Modifier = Modifier
+) {
+    val infinite = rememberInfiniteTransition(label = "precisionPulse")
+    val pulse by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ripple"
+    )
+    val breathe by infinite.animateFloat(
+        initialValue = 0.94f,
+        targetValue = 1.06f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "breathe"
+    )
+
+    Canvas(modifier = modifier) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val outerR = size.minDimension * 0.45f
+
+        // Subtle concentric ambient rings
+        drawCircle(
+            color = PureWhite.copy(alpha = if (isAligned || isHere) 0.16f else 0.08f),
+            radius = outerR,
+            center = center,
+            style = Stroke(width = 1.5.dp.toPx())
+        )
+        drawCircle(
+            color = PureWhite.copy(alpha = if (isAligned || isHere) 0.10f else 0.05f),
+            radius = outerR * 0.72f,
+            center = center,
+            style = Stroke(width = 1.2.dp.toPx())
+        )
+
+        // Expanding soft radar pulse
+        val rippleAlpha = (1f - pulse) * if (isAligned || isHere) 0.28f else 0.16f
+        drawCircle(
+            color = PureWhite.copy(alpha = rippleAlpha),
+            radius = outerR * (0.24f + pulse * 0.76f),
+            center = center,
+            style = Stroke(width = 2.dp.toPx())
+        )
+
+        if (isHere) {
+            // Iconic Apple Find My "Here" glowing concentric orb
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(PureWhite.copy(alpha = 0.42f), Color.Transparent),
+                    center = center,
+                    radius = outerR * 0.82f * breathe
+                ),
+                radius = outerR * 0.82f * breathe,
+                center = center
+            )
+            drawCircle(
+                color = PureWhite.copy(alpha = 0.35f),
+                radius = outerR * 0.44f * breathe,
+                center = center
+            )
+            drawCircle(
+                color = PureWhite,
+                radius = outerR * 0.24f,
+                center = center
+            )
+            return@Canvas
         }
 
-        Spacer(modifier = Modifier.height(24.dp))
-
-        Text(
-            text = if (active != null) zone.guidance else "Walk slowly and rotate 360° to sample live BLE advertisements.",
-            style = MaterialTheme.typography.bodyLarge,
-            color = PureWhite,
-            textAlign = TextAlign.Center
-        )
-
-        Spacer(modifier = Modifier.weight(1f))
-
-        HonestyNoticeCard(
-            title = "Compass-Assisted BLE Sweep",
-            body = "Pointer marks the phone orientation where the strongest BLE RSSI was last sampled. Standard Bluetooth does not provide UWB precision or true directional tracking."
-        )
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        Button(
-            onClick = { if (radarState.isScanning) onStopRadar() else onStartRadar() },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = PureWhite,
-                contentColor = OceanBlue
+        if (!hasArrow) {
+            // Searching state: pulsing white center dot + soft halo (exact Apple Precision Finding searching state)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(PureWhite.copy(alpha = 0.32f), Color.Transparent),
+                    center = center,
+                    radius = outerR * 0.55f * breathe
+                ),
+                radius = outerR * 0.55f * breathe,
+                center = center
             )
-        ) {
-            Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.size(8.dp))
-            Text(if (radarState.isScanning) "Pause Scanning" else "Resume Scanning")
+            drawCircle(
+                color = PureWhite,
+                radius = 18.dp.toPx() * breathe,
+                center = center
+            )
+            return@Canvas
+        }
+
+        // Top 12 o'clock alignment marker notch
+        val topNotch = Offset(center.x, center.y - outerR)
+        drawCircle(
+            color = PureWhite.copy(alpha = if (isAligned) 0.95f else 0.30f),
+            radius = if (isAligned) 7.dp.toPx() else 4.dp.toPx(),
+            center = topNotch
+        )
+
+        // Orbital dot along outer track pointing in arrow direction
+        val orbitRad = Math.toRadians((arrowAngleDeg - 90f).toDouble())
+        val orbitPos = Offset(
+            center.x + (outerR * cos(orbitRad)).toFloat(),
+            center.y + (outerR * sin(orbitRad)).toFloat()
+        )
+        drawCircle(
+            color = PureWhite,
+            radius = 8.dp.toPx(),
+            center = orbitPos
+        )
+        if (isAligned) {
+            drawCircle(
+                color = PureWhite.copy(alpha = 0.35f),
+                radius = 16.dp.toPx(),
+                center = orbitPos
+            )
+        }
+
+        // Exact Apple Find My bold pure-white Precision Arrow
+        val arrowScale = 0.92f + (signalStrength * 0.14f)
+        val arrowHeight = outerR * 1.12f * arrowScale
+        val halfH = arrowHeight * 0.5f
+        val headWidth = arrowHeight * 0.56f
+        val shaftHalfW = arrowHeight * 0.135f
+        val headBaseY = center.y - halfH + arrowHeight * 0.44f
+        val shaftBottomY = center.y + halfH
+        val tipY = center.y - halfH
+
+        rotate(degrees = arrowAngleDeg, pivot = center) {
+            // Subtle ambient glow behind arrow when aligned
+            if (isAligned) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(PureWhite.copy(alpha = 0.25f), Color.Transparent),
+                        center = center,
+                        radius = outerR * 0.78f
+                    ),
+                    radius = outerR * 0.78f,
+                    center = center
+                )
+            }
+
+            // Rounded bold geometric arrow (tip -> right wing -> shaft right -> bottom -> shaft left -> left wing)
+            val arrowPath = Path().apply {
+                moveTo(center.x, tipY)
+                lineTo(center.x + headWidth * 0.5f, headBaseY)
+                lineTo(center.x + shaftHalfW, headBaseY)
+                lineTo(center.x + shaftHalfW, shaftBottomY)
+                lineTo(center.x - shaftHalfW, shaftBottomY)
+                lineTo(center.x - shaftHalfW, headBaseY)
+                lineTo(center.x - headWidth * 0.5f, headBaseY)
+                close()
+            }
+
+            // Soft translucent outline for rounded Apple-style corners
+            drawPath(
+                path = arrowPath,
+                color = Color.Black.copy(alpha = 0.12f),
+                style = Stroke(
+                    width = 16.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
+            drawPath(
+                path = arrowPath,
+                color = PureWhite,
+                style = Stroke(
+                    width = 12.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
+            drawPath(
+                path = arrowPath,
+                color = PureWhite
+            )
         }
     }
 }

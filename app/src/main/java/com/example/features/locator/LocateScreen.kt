@@ -1,5 +1,7 @@
 package com.example.features.locator
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
@@ -26,7 +28,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.GpsOff
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -39,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,53 +53,64 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.audio.LocateAudioTarget
+import com.example.core.database.SavedDeviceEntity
 import com.example.core.permissions.PermissionManager
 import com.example.core.permissions.PermissionSnapshot
 import com.example.deviceengine.ActiveDeviceSession
 import com.example.locator.BleRadarState
+import com.example.locator.CompassHeadingState
+import com.example.locator.LastKnownLocationProvider
+import com.example.locator.PhoneLocationPoint
 import com.example.locator.ProximityEngine
 import com.example.locator.ProximityZone
 import com.example.ui.components.BazzCard
 import com.example.ui.components.BazzSectionHeader
-import com.example.ui.components.HonestyNoticeCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatRelativeTimestamp
-import com.example.ui.theme.DeepOcean
-import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.IceBlue
-import com.example.ui.theme.LightBlue
-import com.example.ui.theme.MutedBlue
-import com.example.ui.theme.OceanBlue
+import com.example.ui.theme.AppleBlue
+import com.example.ui.theme.AppleGreen
+import com.example.ui.theme.AppleOrange
+import com.example.ui.theme.AppleRed
+import com.example.ui.theme.DarkCardSurface
+import com.example.ui.theme.DarkElevatedSurface
+import com.example.ui.theme.MutedGray
+import com.example.ui.theme.OledBlack
 import com.example.ui.theme.PureWhite
-import com.example.ui.theme.SecondaryBlue
-import com.example.ui.theme.SubtleBorderBlue
-import com.example.ui.theme.SuccessGreen
-import com.example.ui.theme.WarningOrange
+import com.example.ui.theme.DarkHairline
 import kotlin.math.cos
 import kotlin.math.sin
 
 @Composable
 fun LocateScreen(
     session: ActiveDeviceSession,
+    savedDevices: List<SavedDeviceEntity>,
     radarState: BleRadarState,
+    compassState: CompassHeadingState,
+    livePhoneLocation: PhoneLocationPoint?,
+    locationServiceEnabled: Boolean,
     activeLocateAudio: LocateAudioTarget,
     permissions: PermissionSnapshot,
     onRefreshPermissions: () -> Unit,
     onStartRadar: () -> Unit,
     onStopRadar: () -> Unit,
+    onCaptureLocationNow: () -> Unit,
     onSelectBeacon: (String) -> Unit,
     onOpenNearbyFinder: () -> Unit,
     onOpenLastKnownLocation: () -> Unit,
     onToggleLocateAudio: (LocateAudioTarget) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -101,84 +118,232 @@ fun LocateScreen(
         onStartRadar()
     }
 
+    // Automatically start live Bluetooth RSSI + GPS scanning when opening Locate if permissions are granted
+    LaunchedEffect(permissions.allBluetoothGranted) {
+        if (permissions.allBluetoothGranted && !radarState.isScanning) {
+            onStartRadar()
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose { onStopRadar() }
     }
 
     val active = radarState.activeReading
+    val hasLiveSignal = active != null && active.zone != ProximityZone.SIGNAL_LOST
     val zone = active?.zone ?: ProximityZone.SIGNAL_LOST
     val zoneColor = when (zone) {
-        ProximityZone.VERY_CLOSE -> SuccessGreen
-        ProximityZone.NEARBY -> IceBlue
-        ProximityZone.GETTING_FARTHER -> WarningOrange
-        ProximityZone.WEAK_SIGNAL -> WarningOrange
-        ProximityZone.SIGNAL_LOST -> MutedBlue
+        ProximityZone.VERY_CLOSE -> AppleGreen
+        ProximityZone.NEARBY -> AppleBlue
+        ProximityZone.GETTING_FARTHER -> AppleOrange
+        ProximityZone.WEAK_SIGNAL -> AppleOrange
+        ProximityZone.SIGNAL_LOST -> MutedGray
+    }
+
+    val matchingSaved = savedDevices.firstOrNull {
+        (session.address != null && it.address.equals(session.address, ignoreCase = true)) ||
+            it.name.equals(session.deviceName, ignoreCase = true)
+    } ?: savedDevices.firstOrNull { it.lastLatitude != null && it.lastLongitude != null }
+
+    val gpsTarget = if (livePhoneLocation != null && matchingSaved?.lastLatitude != null && matchingSaved.lastLongitude != null) {
+        LastKnownLocationProvider.computeBearingToTarget(
+            livePhoneLocation,
+            matchingSaved.lastLatitude,
+            matchingSaved.lastLongitude
+        )
+    } else null
+
+    val miniTargetHeading = when {
+        hasLiveSignal -> compassState.strongestSignalHeading
+        gpsTarget != null -> gpsTarget.bearingDegrees
+        else -> null
+    }
+    val miniRelativeAngle = miniTargetHeading?.let {
+        ((it - compassState.azimuthDegrees + 540f) % 360f) - 180f
     }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 14.dp)
+            .padding(horizontal = 18.dp, vertical = 12.dp)
             .testTag("locate_screen"),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         BazzSectionHeader(
             title = "Find My Earbuds",
             subtitle = session.deviceName,
             trailing = {
                 StatusPill(
-                    label = if (radarState.isScanning) "Scanning" else "Standby",
-                    dotColor = if (radarState.isScanning) SuccessGreen else LightBlue
+                    label = when {
+                        hasLiveSignal -> "Live Signal"
+                        radarState.isScanning -> "Scanning"
+                        else -> "Standby"
+                    },
+                    dotColor = if (hasLiveSignal) AppleGreen else if (radarState.isScanning) AppleBlue else MutedGray
                 )
             }
         )
 
-        // RADAR VISUALIZATION CARD
-        BazzCard(containerColor = DeepOcean) {
+        // HERO PRECISION FINDING ARROW LAUNCHER CARD
+        Surface(
+            onClick = onOpenNearbyFinder,
+            shape = RoundedCornerShape(24.dp),
+            color = if (hasLiveSignal) Color(0xFF15381F) else DarkCardSurface,
+            border = BorderStroke(
+                1.dp,
+                if (hasLiveSignal) AppleGreen.copy(alpha = 0.65f) else DarkHairline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("open_nearby_finder_button")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // Live mini Apple-style Precision Arrow preview badge
+                Box(
+                    modifier = Modifier.size(64.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val c = Offset(size.width / 2f, size.height / 2f)
+                        drawCircle(
+                            color = if (hasLiveSignal || gpsTarget != null) AppleGreen else DarkElevatedSurface,
+                            radius = size.minDimension * 0.48f,
+                            center = c
+                        )
+                        val angle = miniRelativeAngle ?: 0f
+                        rotate(degrees = angle, pivot = c) {
+                            val r = size.minDimension * 0.28f
+                            val p = Path().apply {
+                                moveTo(c.x, c.y - r)
+                                lineTo(c.x + r * 0.65f, c.y + r * 0.1f)
+                                lineTo(c.x + r * 0.22f, c.y + r * 0.1f)
+                                lineTo(c.x + r * 0.22f, c.y + r * 0.85f)
+                                lineTo(c.x - r * 0.22f, c.y + r * 0.85f)
+                                lineTo(c.x - r * 0.22f, c.y + r * 0.1f)
+                                lineTo(c.x - r * 0.65f, c.y + r * 0.1f)
+                                close()
+                            }
+                            drawPath(p, color = PureWhite, style = Stroke(width = 3.dp.toPx(), join = StrokeJoin.Round, cap = StrokeCap.Round))
+                            drawPath(p, color = PureWhite)
+                        }
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Precision Arrow Finder",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = PureWhite
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = when {
+                            hasLiveSignal -> {
+                                val dist = ProximityEngine.formatDistance(active!!.estimatedDistanceMeters)
+                                "~${dist.first} ${dist.second} · ${active.filteredRssi.toInt()} dBm · Tap for full-screen arrow"
+                            }
+                            gpsTarget != null -> {
+                                val dist = ProximityEngine.formatDistance(gpsTarget.distanceMeters)
+                                "${dist.first} ${dist.second} to saved spot · Tap for live GPS arrow"
+                            }
+                            else -> "Full-screen directional arrow with live Bluetooth, compass & GPS"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasLiveSignal) PureWhite.copy(alpha = 0.85f) else MutedGray
+                    )
+                }
+
+                Icon(
+                    imageVector = Icons.Rounded.Navigation,
+                    contentDescription = "Open Precision Finder",
+                    tint = if (hasLiveSignal) AppleGreen else PureWhite,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+
+        // System GPS off alert banner
+        if (!locationServiceEnabled) {
+            Surface(
+                onClick = {
+                    runCatching { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                },
+                shape = RoundedCornerShape(16.dp),
+                color = AppleOrange.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, AppleOrange.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.GpsOff, contentDescription = null, tint = AppleOrange)
+                    Text(
+                        text = "Phone Location (GPS) is turned off. Tap to turn on Location so BLE scanning and GPS spots work.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PureWhite
+                    )
+                }
+            }
+        }
+
+        // LIVE SIGNAL RADAR CARD
+        BazzCard(containerColor = DarkCardSurface) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(214.dp),
+                    .height(196.dp),
                 contentAlignment = Alignment.Center
             ) {
                 BleRadarCanvas(
-                    isScanning = radarState.isScanning,
+                    isScanning = radarState.isScanning || hasLiveSignal,
                     normalizedStrength = ProximityEngine.normalizedSignalMeter(active?.filteredRssi),
                     accentColor = zoneColor,
                     modifier = Modifier.fillMaxSize()
                 )
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = zone.label,
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        text = if (hasLiveSignal) {
+                            val d = ProximityEngine.formatDistance(active!!.estimatedDistanceMeters)
+                            "${d.first} ${d.second}"
+                        } else {
+                            zone.label
+                        },
+                        style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
                         color = PureWhite
                     )
                     Text(
-                        text = active?.let { "${it.filteredRssi.toInt()} dBm · ${it.stabilityPercent}% stable" }
-                            ?: "No live BLE packet",
+                        text = active?.let { "${it.filteredRssi.toInt()} dBm · ${it.sourceLabel}" }
+                            ?: "Searching Bluetooth…",
                         style = MaterialTheme.typography.bodySmall,
-                        color = IceBlue
+                        color = zoneColor
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = if (active != null) zone.guidance else radarState.statusMessage,
+                text = if (hasLiveSignal) zone.guidance else radarState.statusMessage,
                 style = MaterialTheme.typography.bodySmall,
-                color = MutedBlue
+                color = MutedGray
             )
 
-            // Live Filtered RSSI Signal Graph
             if (active != null && active.history.size >= 2) {
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 RssiHistoryGraph(
                     history = active.history,
                     color = zoneColor,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(64.dp)
+                        .height(56.dp)
                 )
             }
 
@@ -192,8 +357,12 @@ fun LocateScreen(
                     onClick = {
                         if (radarState.isScanning) {
                             onStopRadar()
-                        } else if (!permissions.allBluetoothGranted) {
-                            permLauncher.launch(PermissionManager.requiredBluetoothPermissions())
+                        } else if (!permissions.allBluetoothGranted || !permissions.locationGranted) {
+                            val req = buildList {
+                                addAll(PermissionManager.requiredBluetoothPermissions())
+                                addAll(PermissionManager.requiredLocationPermissions())
+                            }.distinct().toTypedArray()
+                            permLauncher.launch(req)
                         } else {
                             onStartRadar()
                         }
@@ -204,7 +373,7 @@ fun LocateScreen(
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = PureWhite,
-                        contentColor = OceanBlue
+                        contentColor = OledBlack
                     )
                 ) {
                     Icon(
@@ -213,14 +382,12 @@ fun LocateScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text(if (radarState.isScanning) "Stop Radar" else "Start Radar")
+                    Text(if (radarState.isScanning) "Stop Scan" else "Start Scan")
                 }
 
                 OutlinedButton(
                     onClick = onOpenNearbyFinder,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("open_nearby_finder_button"),
+                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Icon(
@@ -230,7 +397,7 @@ fun LocateScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("Nearby Mode", color = PureWhite)
+                    Text("Arrow Mode", color = PureWhite)
                 }
             }
         }
@@ -239,15 +406,15 @@ fun LocateScreen(
         BazzCard {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(Icons.Rounded.VolumeUp, contentDescription = "Play Sound", tint = PureWhite)
                 Column {
                     Text("Play Locate Sound", style = MaterialTheme.typography.titleMedium, color = PureWhite)
                     Text(
-                        "Bluetooth A2DP stereo channel beacon (Left / Right / Both)",
+                        "Stereo Bluetooth chirp (Left / Right / Both)",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MutedBlue
+                        color = MutedGray
                     )
                 }
             }
@@ -278,15 +445,9 @@ fun LocateScreen(
                     modifier = Modifier.weight(1f)
                 )
             }
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = "Plays an audible chirp over active Bluetooth A2DP audio panned strictly to the selected earbud channel. Remove earbuds from your ears before playing.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MutedBlue
-            )
         }
 
-        // LAST KNOWN LOCATION SHORTCUT
+        // LAST KNOWN GPS LOCATION CARD
         BazzCard(
             modifier = Modifier
                 .clickable(onClick = onOpenLastKnownLocation)
@@ -299,7 +460,7 @@ fun LocateScreen(
                 Icon(
                     imageVector = Icons.Rounded.LocationOn,
                     contentDescription = "Last Known Location",
-                    tint = IceBlue,
+                    tint = AppleBlue,
                     modifier = Modifier.size(28.dp)
                 )
                 Column(modifier = Modifier.weight(1f)) {
@@ -309,20 +470,45 @@ fun LocateScreen(
                         color = PureWhite
                     )
                     Text(
-                        text = "View map marker, timestamp & phone GPS accuracy",
+                        text = if (matchingSaved?.lastLatitude != null) {
+                            "${String.format("%.4f, %.4f", matchingSaved.lastLatitude, matchingSaved.lastLongitude)} · ${formatRelativeTimestamp(matchingSaved.lastLocationTimestamp)}"
+                        } else {
+                            "Tap to capture & navigate to saved phone GPS spot"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MutedBlue
+                        color = MutedGray
                     )
+                }
+                Surface(
+                    onClick = {
+                        if (!permissions.locationGranted) {
+                            permLauncher.launch(PermissionManager.requiredLocationPermissions())
+                        } else {
+                            onCaptureLocationNow()
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    color = DarkElevatedSurface
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Rounded.MyLocation, contentDescription = "Save Spot", tint = PureWhite, modifier = Modifier.size(16.dp))
+                        Text("Pin", style = MaterialTheme.typography.labelSmall, color = PureWhite)
+                    }
                 }
             }
         }
 
-        // Nearby observed BLE beacons (if any live advertisements received)
+        // Observed live Bluetooth beacons
         if (radarState.nearbyBeacons.isNotEmpty()) {
             BazzCard {
-                Text("Observed BLE Advertisements", style = MaterialTheme.typography.titleMedium, color = PureWhite)
-                Spacer(modifier = Modifier.height(8.dp))
+                Text("Observed Bluetooth Signals", style = MaterialTheme.typography.titleMedium, color = PureWhite)
+                Spacer(modifier = Modifier.height(6.dp))
                 radarState.nearbyBeacons.forEach { beacon ->
+                    val isTracked = active?.address.equals(beacon.address, ignoreCase = true)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -332,27 +518,28 @@ fun LocateScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(beacon.name, style = MaterialTheme.typography.bodyMedium, color = PureWhite)
                             Text(
-                                "${beacon.zone.label} · ${formatRelativeTimestamp(beacon.lastSeenMs)}",
+                                text = beacon.name,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = if (isTracked) FontWeight.SemiBold else FontWeight.Normal
+                                ),
+                                color = if (isTracked) AppleGreen else PureWhite
+                            )
+                            Text(
+                                "${beacon.zone.label} · ${beacon.sourceLabel} · ${formatRelativeTimestamp(beacon.lastSeenMs)}",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MutedBlue
+                                color = MutedGray
                             )
                         }
                         Text(
                             "${beacon.filteredRssi.toInt()} dBm",
                             style = MaterialTheme.typography.labelMedium,
-                            color = IceBlue
+                            color = if (isTracked) AppleGreen else AppleBlue
                         )
                     }
                 }
             }
         }
-
-        HonestyNoticeCard(
-            title = "Signal Proximity Accuracy",
-            body = "BLE RSSI fluctuates with walls, pockets, and orientation. BAZZ reports filtered proximity zones instead of fabricated meter distances and does not claim Ultra-Wideband (UWB) precision."
-        )
 
         Spacer(modifier = Modifier.height(16.dp))
     }
@@ -370,8 +557,8 @@ private fun LocateSoundButton(
         onClick = onClick,
         modifier = modifier.testTag(tag),
         shape = RoundedCornerShape(14.dp),
-        color = if (active) ErrorRed else SecondaryBlue.copy(alpha = 0.72f),
-        border = BorderStroke(1.dp, if (active) PureWhite else SubtleBorderBlue.copy(alpha = 0.55f))
+        color = if (active) AppleRed else DarkElevatedSurface,
+        border = BorderStroke(1.dp, if (active) PureWhite else DarkHairline)
     ) {
         Text(
             text = if (active) "Stop" else label,
@@ -415,7 +602,7 @@ private fun BleRadarCanvas(
 
         listOf(0.32f, 0.58f, 0.82f, 1.0f).forEach { factor ->
             drawCircle(
-                color = SubtleBorderBlue.copy(alpha = 0.42f),
+                color = PureWhite.copy(alpha = 0.12f),
                 radius = maxR * factor,
                 center = center,
                 style = Stroke(width = 1.2.dp.toPx())
@@ -436,7 +623,7 @@ private fun BleRadarCanvas(
             )
             drawLine(
                 brush = Brush.linearGradient(
-                    colors = listOf(accentColor.copy(alpha = 0.1f), accentColor.copy(alpha = 0.85f)),
+                    colors = listOf(accentColor.copy(alpha = 0.08f), accentColor.copy(alpha = 0.85f)),
                     start = center,
                     end = end
                 ),

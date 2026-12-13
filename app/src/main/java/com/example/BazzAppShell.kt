@@ -103,6 +103,8 @@ fun BazzAppShell(
     val discovery by viewModel.discoveryState.collectAsStateWithLifecycle()
     val radar by viewModel.radarState.collectAsStateWithLifecycle()
     val compass by viewModel.compassState.collectAsStateWithLifecycle()
+    val livePhoneLocation by viewModel.livePhoneLocation.collectAsStateWithLifecycle()
+    val locationServiceEnabled by viewModel.locationServiceEnabled.collectAsStateWithLifecycle()
     val headTracking by viewModel.headTrackingState.collectAsStateWithLifecycle()
     val eq by viewModel.eqState.collectAsStateWithLifecycle()
     val locateAudio by viewModel.activeLocateAudio.collectAsStateWithLifecycle()
@@ -300,12 +302,17 @@ fun BazzAppShell(
                         composable(BazzRoutes.LOCATE) {
                             LocateScreen(
                                 session = session,
+                                savedDevices = savedDevices,
                                 radarState = radar,
+                                compassState = compass,
+                                livePhoneLocation = livePhoneLocation,
+                                locationServiceEnabled = locationServiceEnabled,
                                 activeLocateAudio = locateAudio,
                                 permissions = permissions,
                                 onRefreshPermissions = { viewModel.refreshPermissions() },
                                 onStartRadar = { viewModel.startRadar() },
                                 onStopRadar = { viewModel.stopRadar() },
+                                onCaptureLocationNow = { viewModel.capturePhoneLocationNow() },
                                 onSelectBeacon = { viewModel.trackRadarBeacon(it) },
                                 onOpenNearbyFinder = { navController.navigate(BazzRoutes.NEARBY_FINDER) },
                                 onOpenLastKnownLocation = { navController.navigate(BazzRoutes.LOCATION_HISTORY) },
@@ -384,10 +391,19 @@ fun BazzAppShell(
                         composable(BazzRoutes.NEARBY_FINDER) {
                             NearbyFinderScreen(
                                 session = session,
+                                savedDevices = savedDevices,
                                 radarState = radar,
                                 compassState = compass,
+                                livePhoneLocation = livePhoneLocation,
+                                locationServiceEnabled = locationServiceEnabled,
+                                activeLocateAudio = locateAudio,
+                                permissions = permissions,
+                                onRefreshPermissions = { viewModel.refreshPermissions() },
                                 onStartRadar = { viewModel.startRadar() },
                                 onStopRadar = { viewModel.stopRadar() },
+                                onResetSweep = { viewModel.resetPrecisionCompass() },
+                                onToggleLocateAudio = { viewModel.toggleLocateSound(it) },
+                                onAlignmentHaptic = { strong -> viewModel.triggerAlignmentHaptic(strong) },
                                 onBack = { navController.popBackStack() }
                             )
                         }
@@ -396,9 +412,14 @@ fun BazzAppShell(
                             LocationHistoryScreen(
                                 session = session,
                                 savedDevices = savedDevices,
+                                livePhoneLocation = livePhoneLocation,
+                                locationServiceEnabled = locationServiceEnabled,
                                 permissions = permissions,
                                 onRefreshPermissions = { viewModel.refreshPermissions() },
+                                onStartLiveLocation = { viewModel.startLiveLocationOnly() },
+                                onStopLiveLocation = { viewModel.stopLiveLocationOnly() },
                                 onCaptureNow = { viewModel.capturePhoneLocationNow() },
+                                onOpenPrecisionArrow = { navController.navigate(BazzRoutes.NEARBY_FINDER) },
                                 onBack = { navController.popBackStack() }
                             )
                         }
