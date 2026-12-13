@@ -20,21 +20,26 @@ data class FilteredRssiSnapshot(
 )
 
 /**
- * Median + Exponential Moving Average (EMA) RSSI filter to suppress BLE multipath jitter
- * without translating RSSI into guaranteed physical distances.
+ * 1D Scalar Kalman Filter + Hampel outlier guard for Bluetooth GATT/BLE RSSI.
+ * Suppresses indoor 2.4 GHz multipath spikes while tracking real walking distance changes
+ * faster and more accurately than a plain moving average.
  */
 class RssiFilter(
-    private val alpha: Float = 0.28f,
-    private val maxHistory: Int = 36
+    private val processNoiseQ: Float = 0.75f,
+    private val measurementNoiseR: Float = 6.2f,
+    private val maxHistory: Int = 40
 ) {
     private val rawWindow = ArrayDeque<Int>()
     private val filteredHistory = ArrayDeque<Float>()
-    private var currentEma: Float? = null
+
+    private var estimateX: Float? = null
+    private var errorCovarianceP: Float = 4.0f
 
     fun reset() {
         rawWindow.clear()
         filteredHistory.clear()
-        currentEma = null
+        estimateX = null
+        errorCovarianceP = 4.0f
     }
 
     fun pushSample(rssi: Int, timestampMs: Long = System.currentTimeMillis()): FilteredRssiSnapshot {
@@ -42,15 +47,32 @@ class RssiFilter(
         rawWindow.addLast(clamped)
         if (rawWindow.size > 5) rawWindow.removeFirst()
 
+        // Hampel-style spike damping: if a single reading jumps > 12 dB from recent median,
+        // inflate its measurement noise R so one multipath bounce cannot corrupt the Kalman state.
         val sorted = rawWindow.sorted()
         val median = sorted[sorted.size / 2].toFloat()
+        val spike = abs(clamped - median)
+        val effectiveR = if (rawWindow.size >= 3 && spike > 11f) {
+            measurementNoiseR * 4.5f
+        } else {
+            measurementNoiseR
+        }
 
-        val nextEma = currentEma?.let { prev ->
-            alpha * median + (1f - alpha) * prev
-        } ?: median
-        currentEma = nextEma
+        val nextX = if (estimateX == null) {
+            errorCovarianceP = 4.0f
+            clamped.toFloat()
+        } else {
+            // Predict
+            val predictedP = errorCovarianceP + processNoiseQ
+            // Update
+            val kalmanGain = predictedP / (predictedP + effectiveR)
+            val updatedX = estimateX!! + kalmanGain * (clamped - estimateX!!)
+            errorCovarianceP = (1f - kalmanGain) * predictedP
+            updatedX
+        }
+        estimateX = nextX
 
-        filteredHistory.addLast(nextEma)
+        filteredHistory.addLast(nextX)
         if (filteredHistory.size > maxHistory) filteredHistory.removeFirst()
 
         val stability = computeStability(rawWindow)
@@ -58,7 +80,7 @@ class RssiFilter(
 
         return FilteredRssiSnapshot(
             rawRssi = clamped,
-            filteredRssi = nextEma,
+            filteredRssi = nextX,
             stabilityPercent = stability,
             trend = trend,
             history = filteredHistory.toList(),
@@ -71,7 +93,6 @@ class RssiFilter(
         val mean = samples.average()
         val variance = samples.map { (it - mean) * (it - mean) }.average()
         val stdDev = sqrt(variance)
-        // Standard deviation of 0 dB -> 100% stable, >= 12 dB -> 15% stable
         return (100 - (stdDev * 7.0)).toInt().coerceIn(15, 100)
     }
 
@@ -82,9 +103,9 @@ class RssiFilter(
         val earlier = list.dropLast(2).takeLast(3).average()
         val delta = recent - earlier
         return when {
-            delta >= 2.2 -> SignalTrend.APPROACHING
-            delta <= -2.2 -> SignalTrend.MOVING_AWAY
-            abs(delta) < 2.2 -> SignalTrend.STEADY
+            delta >= 2.0 -> SignalTrend.APPROACHING
+            delta <= -2.0 -> SignalTrend.MOVING_AWAY
+            abs(delta) < 2.0 -> SignalTrend.STEADY
             else -> SignalTrend.UNKNOWN
         }
     }

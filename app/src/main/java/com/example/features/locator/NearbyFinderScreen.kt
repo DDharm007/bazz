@@ -195,7 +195,7 @@ fun NearbyFinderScreen(
     )
 
     val distanceMeters: Float? = when {
-        usingBluetoothMode -> activeReading?.estimatedDistanceMeters
+        usingBluetoothMode -> compassState.estimatedTargetDistanceMeters ?: activeReading?.estimatedDistanceMeters
         usingGpsMode -> gpsTarget?.distanceMeters
         else -> null
     }
@@ -311,20 +311,54 @@ fun NearbyFinderScreen(
                         maxLines = 1
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color.Black.copy(alpha = 0.24f)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = when {
-                                usingBluetoothMode -> "${activeReading!!.sourceLabel} · ${activeReading.filteredRssi.toInt()} dBm"
-                                usingGpsMode -> "Live GPS Bearing · ±${gpsTarget!!.phoneAccuracyMeters.toInt()}m"
-                                else -> "Scanning Bluetooth & GPS…"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = PureWhite.copy(alpha = 0.90f),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color.Black.copy(alpha = 0.24f)
+                        ) {
+                            Text(
+                                text = when {
+                                    usingBluetoothMode -> "${activeReading!!.sourceLabel} · ${activeReading.filteredRssi.toInt()} dBm"
+                                    usingGpsMode -> "Live GPS Bearing · ±${gpsTarget!!.phoneAccuracyMeters.toInt()}m"
+                                    else -> "Scanning Bluetooth & GPS…"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PureWhite.copy(alpha = 0.90f),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                        if (usingBluetoothMode && compassState.lockConfidencePercent > 0) {
+                            val confColor = when {
+                                compassState.lockConfidencePercent >= 70 -> Color(0xFF39D98A)
+                                compassState.lockConfidencePercent >= 40 -> Color(0xFFFFAD55)
+                                else -> PureWhite.copy(alpha = 0.65f)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color.Black.copy(alpha = 0.28f),
+                                modifier = Modifier.testTag("precision_confidence_badge")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .background(confColor, CircleShape)
+                                    )
+                                    Text(
+                                        text = "Lock ${compassState.lockConfidencePercent}%",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = PureWhite.copy(alpha = 0.92f)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -378,6 +412,7 @@ fun NearbyFinderScreen(
                     arrowAngleDeg = smoothArrowAngle,
                     compassAzimuthDeg = compassState.azimuthDegrees,
                     signalStrength = animatedStrength,
+                    lockConfidence = if (usingGpsMode) 1f else (compassState.lockConfidencePercent / 100f).coerceIn(0f, 1f),
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -463,11 +498,14 @@ fun NearbyFinderScreen(
                             append("${compassState.azimuthDegrees.toInt()}° ${compassState.cardinalDirection}")
                         }
                         if (usingBluetoothMode) {
+                            if (compassState.stepsDetected > 0) {
+                                append(" · ${compassState.stepsDetected} steps")
+                            }
                             append(" · ${compassState.trackingHint}")
                         } else if (usingGpsMode) {
                             append(" · Guided by live phone GPS")
                         } else {
-                            append(" · Turn slowly or walk to lock signal")
+                            append(" · Turn slowly or walk 2–3 steps to pinpoint")
                         }
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -544,6 +582,7 @@ private fun ApplePrecisionArrowCanvas(
     arrowAngleDeg: Float,
     compassAzimuthDeg: Float,
     signalStrength: Float,
+    lockConfidence: Float,
     modifier: Modifier = Modifier
 ) {
     val infinite = rememberInfiniteTransition(label = "precisionPulse")
@@ -565,6 +604,11 @@ private fun ApplePrecisionArrowCanvas(
         ),
         label = "breathe"
     )
+    val smoothConfidence by animateFloatAsState(
+        targetValue = lockConfidence.coerceIn(0f, 1f),
+        animationSpec = tween(400),
+        label = "lockConfidenceArc"
+    )
 
     Canvas(modifier = modifier) {
         val center = Offset(size.width / 2f, size.height / 2f)
@@ -577,6 +621,18 @@ private fun ApplePrecisionArrowCanvas(
             center = center,
             style = Stroke(width = 1.5.dp.toPx())
         )
+        // Subtle 2D spatial lock confidence progress arc along the outer perimeter
+        if (smoothConfidence > 0.05f && !isHere) {
+            drawArc(
+                color = PureWhite.copy(alpha = if (isAligned) 0.48f else 0.24f),
+                startAngle = -90f,
+                sweepAngle = 360f * smoothConfidence,
+                useCenter = false,
+                topLeft = Offset(center.x - outerR, center.y - outerR),
+                size = androidx.compose.ui.geometry.Size(outerR * 2f, outerR * 2f),
+                style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
+            )
+        }
         drawCircle(
             color = PureWhite.copy(alpha = if (isAligned || isHere) 0.11f else 0.05f),
             radius = outerR * 0.72f,

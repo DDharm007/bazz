@@ -175,6 +175,19 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun `Kalman RssiFilter damps multipath dropout spikes without losing responsiveness`() {
+        val filter = RssiFilter()
+        var t = 10_000L
+        repeat(6) {
+            filter.pushSample(-58, t)
+            t += 200L
+        }
+        // Sudden -95 dBm multipath dropout spike should be heavily damped (stay well above -68 dBm)
+        val spiked = filter.pushSample(-95, t)
+        assertTrue("Expected Kalman filter to damp -95 dBm spike, got ${spiked.filteredRssi}", spiked.filteredRssi > -68f)
+    }
+
+    @Test
     fun `DirectionalSignalTracker ignores uninitialized 0-deg North and points back when walking away to door`() {
         val tracker = DirectionalSignalTracker()
 
@@ -182,39 +195,98 @@ class ExampleUnitTest {
         val beforeReady = tracker.pushSample(filteredRssi = -52f, headingDeg = 0f, headingReady = false, nowMs = 1_000L)
         assertNull(beforeReady.peakHeading)
 
-        // 2. Sensors ready: user starts near earbuds facing East (90°) and walks East toward the door.
-        // As they walk East (90°), signal drops from -54 dBm down to -66 dBm.
-        var t = 2_000L
-        val dropRssi = listOf(-54f, -56f, -59f, -62f, -65f, -68f)
-        var lastSnap = beforeReady
-        for (r in dropRssi) {
-            tracker.onUserMotionDetected(t)
-            lastSnap = tracker.pushSample(filteredRssi = r, headingDeg = 90f, headingReady = true, nowMs = t)
-            t += 400L
+        // 2. Earbuds sit West at (-1.2m, 0m). User starts at (0,0) facing East (90°) and walks 5 steps East toward door.
+        fun simRssi(ux: Float, uy: Float, headingDeg: Float, bx: Float, by: Float): Float {
+            val dx = bx - ux
+            val dy = by - uy
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).coerceAtLeast(0.3)
+            val bearing = kotlin.math.atan2(dx.toDouble(), dy.toDouble())
+            val facing = kotlin.math.cos(bearing - Math.toRadians(headingDeg.toDouble()))
+            return (-55.0 - 24.0 * kotlin.math.log10(dist) + 3.2 * facing).toFloat()
         }
 
-        // Since user walked East (90°) and RSSI dropped, earbuds are BEHIND them -> West (270°), NOT North (0°)!
+        var t = 2_000L
+        var lastSnap = tracker.pushSample(simRssi(tracker.userX, tracker.userY, 90f, -1.2f, 0f), 90f, true, t)
+        repeat(5) {
+            t += 600L
+            tracker.recordStep(headingDeg = 90f, stepLengthMeters = 0.68f, headingReady = true)
+            lastSnap = tracker.pushSample(simRssi(tracker.userX, tracker.userY, 90f, -1.2f, 0f), 90f, true, t)
+        }
+
+        // Since user walked East (90°) away from earbuds at (-1.2, 0), earbuds are straight behind -> West (270°)!
         assertNotNull(lastSnap.peakHeading)
         assertEquals(270f, lastSnap.peakHeading!!, 15f)
     }
 
     @Test
-    fun `DirectionalSignalTracker rebases at farther spot so stronger local direction wins over old close peak`() {
+    fun `DirectionalSignalTracker 360-deg body-shadowing sweep pinpoints strongest direction at stationary spot`() {
         val tracker = DirectionalSignalTracker()
-        // Initially very close near desk facing South (180°) at -50 dBm
-        tracker.pushSample(-50f, headingDeg = 180f, headingReady = true, nowMs = 1_000L)
-
-        // Now user is at the door 4 seconds later, overall signal is around -72 dBm (much weaker than -50 dBm)
-        var t = 2_000L
-        repeat(10) {
-            tracker.pushSample(-74f, headingDeg = 180f, headingReady = true, nowMs = t)
+        // Earbuds are directly East (90°). Turning around on the spot gives strongest signal facing 90° and weakest facing 270°.
+        val sweep = listOf(
+            0f to -67f,
+            45f to -64.8f,
+            90f to -63.8f,
+            135f to -64.8f,
+            180f to -67f,
+            225f to -69.2f,
+            270f to -70.2f,
+            315f to -69.2f,
+            90f to -63.8f
+        )
+        var t = 5_000L
+        var snap = tracker.pushSample(-67f, 0f, true, t)
+        for ((deg, rssi) in sweep) {
             t += 500L
+            snap = tracker.pushSample(rssi, deg, true, t)
         }
-        // Now user turns toward East (90°) where earbuds actually are, getting -67 dBm (stronger at the door!)
-        tracker.pushSample(-67f, headingDeg = 90f, headingReady = true, nowMs = t)
-        val snap = tracker.pushSample(-66.5f, headingDeg = 90f, headingReady = true, nowMs = t + 300L)
+        assertNotNull(snap.peakHeading)
+        assertEquals(90f, snap.peakHeading!!, 18f)
+    }
+
+    @Test
+    fun `DirectionalSignalTracker L-shape 2D walk trilaterates exact earbud bearing with high confidence`() {
+        val tracker = DirectionalSignalTracker()
+        val budX = -1.5f
+        val budY = 2.5f
+
+        fun simRssi(ux: Float, uy: Float, headingDeg: Float): Float {
+            val dx = budX - ux
+            val dy = budY - uy
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).coerceAtLeast(0.3)
+            val bearing = kotlin.math.atan2(dx.toDouble(), dy.toDouble())
+            val facing = kotlin.math.cos(bearing - Math.toRadians(headingDeg.toDouble()))
+            return (-56.0 - 24.0 * kotlin.math.log10(dist) + 3.2 * facing).toFloat()
+        }
+
+        var t = 10_000L
+        // Initial sample at (0,0) facing East
+        var snap = tracker.pushSample(simRssi(tracker.userX, tracker.userY, 90f), 90f, true, t)
+        // Walk 3 steps East (90°)
+        repeat(3) {
+            t += 600L
+            tracker.recordStep(headingDeg = 90f, stepLengthMeters = 0.68f, headingReady = true)
+            snap = tracker.pushSample(simRssi(tracker.userX, tracker.userY, 90f), 90f, true, t)
+        }
+        // Turn North (0°) and walk 3 steps North (forming an L-shape baseline)
+        repeat(3) {
+            t += 600L
+            tracker.recordStep(headingDeg = 0f, stepLengthMeters = 0.68f, headingReady = true)
+            snap = tracker.pushSample(simRssi(tracker.userX, tracker.userY, 0f), 0f, true, t)
+        }
+
+        val trueBearing = ((Math.toDegrees(
+            kotlin.math.atan2((budX - tracker.userX).toDouble(), (budY - tracker.userY).toDouble())
+        ).toFloat()) + 360f) % 360f
 
         assertNotNull(snap.peakHeading)
-        assertEquals(90f, snap.peakHeading!!, 15f)
+        val angularError = kotlin.math.abs(CompassEngine.shortestSignedDelta(trueBearing, snap.peakHeading!!))
+        assertTrue(
+            "Expected 2D L-walk bearing within 20° of $trueBearing°, got ${snap.peakHeading} (err=$angularError°)",
+            angularError <= 20f
+        )
+        assertTrue(
+            "Expected high 2D lock confidence (>= 60%), got ${snap.confidencePercent}%",
+            snap.confidencePercent >= 60
+        )
     }
 }

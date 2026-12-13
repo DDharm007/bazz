@@ -78,7 +78,7 @@ class BleRadar(
     fun pushConnectedGattRssi(address: String, name: String, rssi: Int) {
         val now = System.currentTimeMillis()
         val key = address.uppercase()
-        val filter = filters.getOrPut(key) { RssiFilter(alpha = 0.34f) }
+        val filter = filters.getOrPut(key) { RssiFilter(processNoiseQ = 0.95f, measurementNoiseR = 5.5f) }
         val filtered = filter.pushSample(rssi, now)
         val zone = ProximityEngine.classify(filtered.filteredRssi, filtered.trend, now, now)
         val distMeters = ProximityEngine.estimateDistanceMeters(filtered.filteredRssi)
